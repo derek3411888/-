@@ -30,15 +30,13 @@ LFW_Paths(root) {
     targets["client-win64-shipping.exe"] := gameRoot = "" ? "" : MPG_CanonicalPath(gameRoot "\Client\Binaries\Win64\Client-Win64-Shipping.exe")
     targets["wuthering waves.exe"] := gameRoot = "" ? "" : MPG_CanonicalPath(gameRoot "\Wuthering Waves.exe")
     targets["lrmcai.exe"] := LFW_ConfiguredPath(config,"LRMC")
-    targets["ok-ww.exe"] := LFW_ConfiguredPath(config,"OKWW")
-    SplitPath(targets["ok-ww.exe"],,&okwwRoot)
     recorder := LFW_ConfiguredPath(config,"ffmpeg_exe","screen_recording",root "\tools\ffmpeg\bin\ffmpeg.exe")
-    return {targets:targets,okwwRoot:okwwRoot,recorder:recorder}
+    return {targets:targets,recorder:recorder}
 }
 
 LFW_Classify(record,paths) {
     name := StrLower(LauncherCleanup_NativeRecordValue(record,"Name"))
-    if !paths.targets.Has(name) && name != "python.exe" && name != "pythonw.exe" && name != "ffmpeg.exe"
+    if !paths.targets.Has(name) && name != "ffmpeg.exe"
         return "unrelated"
     image := LauncherCleanup_NativeRecordValue(record,"ExecutablePath")
     if image = ""
@@ -61,18 +59,7 @@ LFW_Classify(record,paths) {
                 return "recorder" ; never force-stop a recorder in the launcher
         return "unrelated"
     }
-    titleMatched := false
-    if record.HasOwnProp("titles")
-        for title in record.titles
-            if RegExMatch(title,"i)^OK-WW\s+v[\d.]+\s+Global(?:\s*-\s*OK-WW)?\s*$")
-                titleMatched := true
-    if paths.okwwRoot = ""
-        return titleMatched ? "unknown" : "unrelated"
-    if InStr(image,LauncherCleanup_NormalizePath(paths.okwwRoot) "\") != 1
-        return "unrelated"
-    if command = ""
-        return "unknown"
-    return titleMatched || RegExMatch(command,"i)ok-ww|okww") ? "owned" : "unknown"
+    return "unrelated"
 }
 
 ; Some live processes expose Name/CreationDate to WMI but omit the image.
@@ -142,10 +129,6 @@ LFW_Record(proc,ops := unset) {
         record.ExecutablePath := resolved.image
         record.imageObservation := resolved.reason
     }
-    record.titles := []
-    if RegExMatch(record.Name,"i)^pythonw?\.exe$")
-        for hwnd in WinGetList("ahk_pid " record.ProcessId)
-            try record.titles.Push(WinGetTitle("ahk_id " hwnd))
     return record
 }
 
@@ -154,7 +137,7 @@ class LauncherFreshWorkflowIo {
     Inventory() {
         records := []
         query := "Select ProcessId,Name,ExecutablePath,CommandLine,CreationDate from Win32_Process where ("
-            . "Name='LRMCAI.exe' OR Name='ok-ww.exe' OR Name='python.exe' OR Name='pythonw.exe' OR "
+            . "Name='LRMCAI.exe' OR "
             . "Name='Client-Win64-Shipping.exe' OR Name='Wuthering Waves.exe' OR Name='ffmpeg.exe')"
         for proc in ComObjGet("winmgmts:").ExecQuery(query)
             records.Push(LFW_Record(proc))
@@ -163,11 +146,8 @@ class LauncherFreshWorkflowIo {
     Close(expected) {
         ; Reuse the existing retained-handle identity guard. Snapshot PID/name
         ; alone is never authority to terminate a process.
-        ; Native configured executables are identified by canonical image and
-        ; creation time. Unlike shared Python runtimes they do not need a
-        ; command line; WMI can omit it even for the elevated launcher.
-        commandRequired := !this.paths.targets.Has(StrLower(expected.Name))
-        if expected.CreationDate = "" || (commandRequired && expected.CommandLine = "") || LFW_Classify(expected,this.paths) != "owned" {
+        ; 受管程式以建立時間及完整路徑識別，命令列可能因權限而空白。
+        if expected.CreationDate = "" || LFW_Classify(expected,this.paths) != "owned" {
             WriteLog("全新啟動清理未送出：必要身分欄位不足 | PID=" expected.ProcessId
                 " name=" expected.Name " creation=" (expected.CreationDate != "")
                 " command=" (expected.CommandLine != "") " kind=" LFW_Classify(expected,this.paths),"WARN")
@@ -188,7 +168,7 @@ class LauncherFreshWorkflowIo {
             return !ProcessExist(Integer(expected.ProcessId))
         }
         current := LFW_Record(current)
-        if current.CreationDate != expected.CreationDate || (commandRequired && current.CommandLine != expected.CommandLine)
+        if current.CreationDate != expected.CreationDate
             || current.ExecutablePath != expected.ExecutablePath || LFW_Classify(current,this.paths) != "owned" {
             WriteLog("全新啟動清理未送出：程序身分已變動 | PID=" expected.ProcessId,"WARN")
             return false

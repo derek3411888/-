@@ -6,6 +6,13 @@ try {
     $source=[IO.File]::ReadAllText((Join-Path $root 'payload\全自動.ahk'))
     $actual=[regex]::Match($source,'(?ms)^RemotePauseHookTick\(.*?(?=^TrySendRunCtrlF1ToLrmc\()').Value
     if(-not $actual){throw 'Missing remote UI hooks'}
+    $actual=$actual.Replace('WaitGameReadyAfterConnect(','HookConnectBackup(').Replace('WaitEscMenuOCR(','HookReady(').Replace('FileExist(','HookFileExist(')
+    # 擷取實際等待程式；畫面、命令及時鐘均由記憶體替身提供，不碰遊戲。
+    $waitCode=[regex]::Match($source,'(?ms)^GameReadyGenerationValid\(.*?^WaitEscMenuOCR\(.*?^\}').Value
+    $waitCode=$waitCode.Replace('FileExist(','HookFileExist(').Replace('WinExist(','HookWinExist(')
+    $connectCode=[regex]::Match($source,'(?ms)^WaitGameReadyAfterConnect\(.*?^\}').Value
+    $failure=[regex]::Match($source,'(?ms)^if !gameReadyResult.ok && InStr\(gameReadyResult.phase.*?^\}').Value
+    if(!$waitCode -or !$connectCode){throw '缺少連接等待區段'}
     $testPath=Join-Path $context.RunRoot 'remote-startup-hooks.ahk'
     $harness=@"
 #Requires AutoHotkey v2.0
@@ -15,6 +22,11 @@ global __REMOTE_PAUSE_HOTKEY_BUSY := false, __REMOTE_PAUSE_HOOK_NONCE := -1
 global __REMOTE_RESUME_SYNC_BUSY := false, __REMOTE_RESUME_HOOK_NONCE := -1
 global __REWARD_MONITOR_ACTIVE := false, __REWARD_MONITOR_COMPLETION_PENDING := false
 global HOOK_FIXTURE := {aux:0,ui:0,current:true,f9:0,readiness:0,resume:0,ready:false}, TIMERS := [], LRMC_PRESENT := false
+global GM_GAME_MAINTENANCE_HIT := false, fakeTime := 0, captures := 0, cancelMode := "", localWaits := 0
+global confirmCalls := 0, graceEntered := false, GM_CONTROLLER := {}
+global REMOTE_STOP_IN_PROGRESS := false, EXITING_FROM_TRAY := false, __RESTART_IN_PROGRESS := false
+global REMOTE_SERVER_SWITCH_PENDING := false, REMOTE_UPDATE_RESTART_NONCE := 0, pauseAt := -1
+global __NEXTSERVER_RESTART := false, __CLEAN_FINAL_EXIT_REQUESTED := false, __SOFT_PAUSE_TOTAL_MS := 0
 GMTest_Run(TestHooks)
 TestHooks() {
     global RC_COMMAND_APPLY_IN_PROGRESS, HOOK_FIXTURE, TIMERS, LRMC_PRESENT
@@ -42,7 +54,46 @@ TestHooks() {
     RemoteRunResumeHookTick(122)
     GMTest_Assert(HOOK_FIXTURE.readiness = 2,"each resume must independently verify readiness")
     GMTest_Assert(HOOK_FIXTURE.resume = 1,"ready game resumes LRMCAI exactly once")
+    ; 登入備援命中時須傳遞同一命令世代，且未就緒不送快捷鍵。
+    HOOK_FIXTURE.backup := true, HOOK_FIXTURE.ready := false
+    RemoteRunResumeHookTick(123)
+    GMTest_Assert(HOOK_FIXTURE.nonce = 123 && HOOK_FIXTURE.resume = 1,"異地備援須等待同世代連接就緒")
+    global fakeTime,captures,cancelMode,localWaits,confirmCalls,graceEntered
+    ; 實際啟動失敗分支須封口並明示處理方式；禁止落入正常啟動。
+    HOOK_FIXTURE.closed := 0, HOOK_FIXTURE.tip := ""
+    TestFailure({ok:false,phase:"connect_guard"})
+    GMTest_Assert(HOOK_FIXTURE.closed = 1 && InStr(HOOK_FIXTURE.tip,"connect_guard") && InStr(HOOK_FIXTURE.tip,"重新啟動"),"連接失敗未封口或未說明原因")
+    global __RESTART_IN_PROGRESS
+    __RESTART_IN_PROGRESS := true
+    TestFailure({ok:false,phase:"connect_cancelled"})
+    GMTest_Assert(HOOK_FIXTURE.closed = 1,"交接期間不可封口")
+    __RESTART_IN_PROGRESS := false
+    ; 模擬第一次覆核途中暫停，恢復後必須重新辨識；已消耗機會或換服不能補點。
+    for mode in ["resume","spent","switch"] {
+        cancelMode := mode, fakeTime := 0, captures := 0, confirmCalls := 0
+        result := WaitGameReadyAfterConnect(12)
+        GMTest_Assert(result.ok = (mode = "resume") && confirmCalls = (mode = "resume" ? 2 : 1),"暫停後重新觀察：" mode)
+    }
+    ; 第二次取樣途中換代不可誤報成功；送出後等待被取消不得進入寬限。
+    for mode in ["pause","stop","new_run","second_sample","after_click","grace","local"] {
+        cancelMode := mode, fakeTime := 0, captures := 0, localWaits := 0, HOOK_FIXTURE.current := true
+        confirmCalls := 0, graceEntered := false
+        result := WaitGameReadyAfterConnect(12,150,mode = "local" ? -1 : 123)
+        GMTest_Assert(confirmCalls = ((mode = "after_click" || mode = "grace") ? 1 : 0),"確認送出次數：" mode)
+        GMTest_Assert(graceEntered = (mode = "grace"),"確認只在寬限案例進入寬限：" mode)
+        if mode = "local"
+            GMTest_Assert(result.ok && localWaits = 1 && captures = 2,"一般啟動保留軟暫停及雙樣本")
+        else {
+            GMTest_Assert(!result.ok && result.phase = "superseded","失效的舊世代不可放行：" mode)
+            GMTest_Assert(localWaits = 0 && fakeTime <= 52100,"不可卡入本機暫停或多等寬限：" mode)
+        }
+    }
 }
+TestFailure(gameReadyResult) {
+$failure
+    throw Error("停止後不可繼續啟動")
+}
+TryStopScreenRecording(args*) => HOOK_FIXTURE.closed++
 GM_IsGateActive() => false
 IsRemoteHookGenerationCurrent(args*) => HOOK_FIXTURE.current
 AcquireRemoteHookGenerationGuard(state,nonce,&mutex,context) {
@@ -54,8 +105,12 @@ PauseAuxManagedScriptsOnRemotePause() => HOOK_FIXTURE.aux++
 ResumeAuxManagedScriptsAfterRemoteRun() => HOOK_FIXTURE.aux++
 ProcessExist(args*) => LRMC_PRESENT
 SetTimer(callback,period) => TIMERS.Push(callback)
-WriteLog(args*) => 0
-FileExist(args*) => true
+WriteLog(message,args*) {
+    global graceEntered
+    if InStr(message,"追加載入寬限")
+        graceEntered := true
+}
+HookFileExist(args*) => true
 WaitForTemplateVisible(args*) => HOOK_FIXTURE.ui++ && false
 ClickTemplateIfFound(args*) => HOOK_FIXTURE.ui++
 SendHotkeyToLrmc(key,args*) {
@@ -64,11 +119,18 @@ SendHotkeyToLrmc(key,args*) {
     HOOK_FIXTURE.f9++
     return true
 }
-GetWutheringGameHwnd() => HOOK_FIXTURE.ui++
+GetWutheringGameHwnd() {
+    HOOK_FIXTURE.ui++
+    return 12
+}
 WaitForWutheringGameWindow(args*) => HOOK_FIXTURE.ui++
-IsTemplateVisible(args*) => false
-WaitLoginScreenClearedByOcrAndCenterClick(args*) => HOOK_FIXTURE.ui++
-WaitEscMenuOCR(args*) {
+IsTemplateVisible(args*) => HOOK_FIXTURE.HasOwnProp("backup")
+; 異地登入走同一條連接與就緒守門，普通恢復不需要點擊。
+HookConnectBackup(hwnd,grace,nonce) {
+    HOOK_FIXTURE.nonce := nonce
+    return {ok:HookReady()}
+}
+HookReady(args*) {
     HOOK_FIXTURE.ui++, HOOK_FIXTURE.readiness++
     return HOOK_FIXTURE.ready
 }
@@ -78,6 +140,71 @@ TrySendRunCtrlF1ToLrmc(args*) {
     HOOK_FIXTURE.resume++
     return true
 }
+; 使用虛擬時間：PAUSE 時凍結本機時鐘，遠端檢查仍必須及時返回。
+PauseAwareTickMs() => cancelMode = "pause" ? 0 : fakeTime
+MonotonicTickMs() => fakeTime
+Sleep(ms) {
+    global localWaits,fakeTime
+    localWaits++, fakeTime += ms
+    GMTest_Assert(cancelMode = "local" || cancelMode = "resume" || cancelMode = "spent" || cancelMode = "switch","不得進入無限軟暫停")
+}
+RawSleep(ms) {
+    global fakeTime
+    fakeTime += ms
+    if fakeTime >= 100000
+        throw Error("舊世代等待未中止")
+    if fakeTime >= (cancelMode = "after_click" ? 2100 : cancelMode = "grace" ? 52100 : 100)
+        && cancelMode != "second_sample"
+        HOOK_FIXTURE.current := false
+}
+FileExist(args*) => true
+GM_GameMaintenanceProbe(args*) => false
+RC_IsPaused() => cancelMode = "resume" && confirmCalls = 1 && localWaits = pauseAt
+GM_BeforeConnect() => true
+GM_LoginScheduleToken() => "1|" GMHost_ScheduleKey(GM_CONTROLLER)
+GMHost_ScheduleKey(c) => cancelMode = "switch" && confirmCalls ? "換服" : "原服"
+IsLoginScreenByOcr(args*) => true
+WriteStep(args*) => 0
+WriteStepResult(args*) => 0
+ShowTip(msg,args*) => HOOK_FIXTURE.tip := msg
+HookWinExist(args*) => 12
+GetWutheringWindowIdentity(hwnd,&pid,&cls,&note) {
+    pid := 42, cls := "UnrealWindow"
+    return true
+}
+class GameConnectIo {
+    __New(hwnd) => this.sent := false
+    Intent() => RC_IsPaused() ? "PAUSE" : "RUN"
+    Alive() => true
+    Foreground() => 12
+    Observe(args*) => {candidate:{}}
+    Confirm(args*) {
+        global confirmCalls, pauseAt
+        confirmCalls++
+        if confirmCalls = 1 && (cancelMode = "resume" || cancelMode = "spent" || cancelMode = "switch") {
+            this.sent := cancelMode = "spent"
+            pauseAt := localWaits
+            return false
+        }
+        return this.sent := true
+    }
+}
+class ReadyFrame {
+    width := 1280
+    height := 720
+    Crop(args*) => this
+    ImageSearch(args*) => true
+}
+ImagePutBuffer(args*) {
+    global captures
+    captures++
+    if captures = 2 && cancelMode = "second_sample"
+        HOOK_FIXTURE.current := false
+    return ReadyFrame()
+}
+IsValidImagePutSearchHit(args*) => cancelMode = "local" || cancelMode = "second_sample" || (cancelMode = "resume" && confirmCalls = 2)
+$waitCode
+$connectCode
 $actual
 "@
     [IO.File]::WriteAllText($testPath,$harness,[Text.UTF8Encoding]::new($true))
@@ -89,7 +216,7 @@ $actual
     # Only isolated test copies are mutated; the production source is untouched.
     $mutations=@(
         @{Name='missing-f9';From='if SendHotkeyToLrmc("{F9}", "遠端PAUSE", "PAUSE", generationNonce)';To='if true';Expected='active LRMCAI pause sends exactly one F9'},
-        @{Name='missing-readiness';From='if !WaitEscMenuOCR(hwnd, 90)';To='if false';Expected='Ctrl+F1 follows successful readiness verification'},
+        @{Name='missing-readiness';From='if !ready {';To='if false {';Expected='Ctrl+F1 follows successful readiness verification'},
         @{Name='missing-resume';From='TrySendRunCtrlF1ToLrmc("遠端RUN恢復", generationNonce)';To='WriteLog("test mutation: omitted resume")';Expected='ready game resumes LRMCAI exactly once'}
     )
     foreach($mutation in $mutations) {

@@ -150,7 +150,8 @@ function Resolve-GMLaunchEntry {
             }
             if ($extension -ne '.exe' -or [IO.Path]::GetFileName($path) -match '^(?:cmd|powershell|pwsh|wscript|cscript|rundll32|mshta)\.exe$') { throw 'Executable wrapper not allowed' }
             $result.kind='exe'; $result.target=$path; $result.realPath=Get-GMRealPath $path
-            if ($result.arguments -and $result.arguments -notmatch '^\s*-applaunch\s+3513350\s*$') { throw 'Unsupported launch arguments' }
+            # 只解析鳴潮專用捷徑。實際命令由已驗證的啟動器重新組成，不直接執行捷徑文字。
+            if ($result.arguments -and $result.arguments -notmatch '^\s*(?:-applaunch\s+3513350|--game\s+Aki)\s*$') { throw 'Unsupported launch arguments' }
             break
         }
         if (-not $result.target) { throw 'No launch target' }
@@ -179,7 +180,7 @@ function Resolve-GMInstallEvidence {
             if ($kind -eq 'exe') {
                 $entryMatches=(Test-GMInstallWithin $real $root) -and -not $arguments
                 if ($real -and $real.Equals($launcher,[StringComparison]::OrdinalIgnoreCase)) {
-                    $entryMatches=($provider -eq 'kuro' -and -not $arguments) -or ($provider -eq 'steam' -and $arguments -match '^\s*-applaunch\s+3513350\s*$')
+                    $entryMatches=($provider -eq 'kuro' -and (-not $arguments -or $arguments -match '^\s*--game\s+Aki\s*$')) -or ($provider -eq 'steam' -and $arguments -match '^\s*-applaunch\s+3513350\s*$')
                 }
                 if($provider -eq 'kuro' -and $real -and $launcher -and -not $arguments) {
                     $launcherRoot=(Split-Path $launcher -Parent).TrimEnd('\')+'\'
@@ -199,6 +200,9 @@ function Resolve-GMInstallEvidence {
     $result.provider=$match.provider; $result.gameRoot=$install.realRoot; $result.launcherPath=$install.launcherPath
     $result.appId=if($result.provider -eq 'steam'){3513350}else{0}
     $result.evidence=@('configured-entry-matches-canonical-game-root','installation-files-verified')
+    if ($result.provider -eq 'kuro' -and (Get-GMInstallField $install 'kuroGames' $false)) {
+        $result.evidence+='kuro-games-aki'
+    }
     $result.updateAdapterReady=[bool](Get-GMInstallField $install 'adapterVerified' $false)
     $result.manifestPath=[string](Get-GMInstallField $install 'manifestPath' '')
     $result.contentLogPath=[string](Get-GMInstallField $install 'contentLogPath' '')
@@ -274,10 +278,11 @@ function Get-GMInstallInventory {
         if ([IO.File]::Exists($launcher) -and [IO.File]::Exists($gameExe)) {
             try {
                 $version=[Diagnostics.FileVersionInfo]::GetVersionInfo($launcher)
-                if ($version.CompanyName -match '(?i)Kuro' -and $version.ProductName -eq 'Wuthering Waves') {
+                # 新版共用啟動器更換了產品名稱，仍須核對同一安裝下的鳴潮主程式。
+                if ($version.CompanyName -match '(?i)Kuro' -and $version.ProductName -in @('Wuthering Waves','KURO GAMES')) {
                     $realRoot=Get-GMRealPath $root
                     if (Test-GMInstallWithin (Get-GMRealPath $gameExe) $realRoot) {
-                        $kuroInstalls+=[pscustomobject]@{installed=$true;root=$root;realRoot=$realRoot;launcherPath=(Get-GMRealPath $launcher);identityVerified=$true;adapterVerified=$false;launcherVersion=$version.FileVersion}
+                        $kuroInstalls+=[pscustomobject]@{installed=$true;root=$root;realRoot=$realRoot;launcherPath=(Get-GMRealPath $launcher);identityVerified=$true;adapterVerified=$false;launcherVersion=$version.FileVersion;kuroGames=($version.ProductName -eq 'KURO GAMES')}
                         $evidence+=Get-GMFileIdentity $launcher; $evidence+=Get-GMFileIdentity $gameExe
                     }
                 }

@@ -142,7 +142,7 @@ class GameAccountLoginIo {
         }
         return false
     }
-    Observe() {
+    Observe(connect := false) {
         obs := {candidate:0,accountDialog:false,capturedAt:this.Now(),width:0,height:0}
         path := RuntimeFiles_NewImagePath("account_login")
         try {
@@ -163,7 +163,8 @@ class GameAccountLoginIo {
             ImagePutFile({Buffer:frame},path)
             blocks := this.ocr.ocr_from_file(path,,true)
             obs.accountDialog := GL_IsAccountDialog(blocks)
-            obs.candidate := GL_Classify(blocks,frame.width,frame.height)
+            obs.candidate := connect ? GL_ConnectCandidate(blocks,frame.width,frame.height)
+                : GL_Classify(blocks,frame.width,frame.height)
             if IsObject(obs.candidate) {
                 obs.targetHwnd := this.RootAt(rect.x+obs.candidate.x,rect.y+obs.candidate.y)
                 if !beforeTargets.Has(obs.targetHwnd) {
@@ -202,14 +203,20 @@ class GameAccountLoginIo {
                 if !this.FinalGuard(obs) || !GetInteractiveDesktopState().ok || !this.InputQuiescent()
                     || !this.Unoccluded(this.Rect(this.hwnd),this.VisibleStack())
                     return this.Reject("click_guard")
-                this.ClickMouse(x,y)
+                ; 連接流程須在游標移動後、真正送出前再取得命令鎖與保存意圖。
+                if !this.CommitClick(obs,x,y)
+                    return this.Reject("commit_guard")
             } finally Critical(priorCritical)
-            WriteLog("已用實體滑鼠點擊已驗證的登入按鈕 | hwnd=" obs.targetHwnd " pid=" this.pid
-                " screen=" x "," y " | context=KURO 帳號登入","INFO")
+            WriteLog("已用實體滑鼠點擊已驗證的按鈕 | hwnd=" obs.targetHwnd " pid=" this.pid
+                " screen=" x "," y " | context=" obs.candidate.label,"INFO")
             return true
         } catch {
             return this.Reject("click_exception")
         } finally CoordMode("Mouse",oldMode)
+    }
+    CommitClick(obs,x,y) {
+        this.ClickMouse(x,y)
+        return true
     }
     Reject(stage,detail := "") {
         this.lastFailure := stage
@@ -237,6 +244,56 @@ class GameAccountLoginIo {
             || fresh.targetHwnd != obs.targetHwnd
             return this.Reject("fresh_candidate")
         return this.ClickVisibleCandidate(fresh)
+    }
+}
+
+; 連接只允許遊戲本身，不沿用帳號彈窗允許的同程序對話框。
+class GameConnectIo extends GameAccountLoginIo {
+    sent := false
+    generation := -1
+    token := ""
+    SurfaceAllowed(hwnd) => hwnd = this.hwnd && super.SurfaceAllowed(hwnd)
+    Intent() {
+        if this.generation >= 0 && !IsRemoteHookGenerationCurrent("RUN",this.generation)
+            return "STOP"
+        return super.Intent()
+    }
+    Foreground() => DllCall("GetForegroundWindow","Ptr")
+    FinalGuard(obs,requireDay := true) {
+        global GM_CONTROLLER
+        return !this.sent && this.Foreground() = this.hwnd && this.token = GM_LoginScheduleToken()
+            && super.FinalGuard(obs,requireDay && !GM_CONTROLLER.managed)
+    }
+    Confirm(obs) {
+        global CURRENT_SERVER_TARGET
+        if !IsObject(obs.candidate) || !this.FinalGuard(obs,false)
+            return false
+        ; 切服完可能被人工變更；遠端恢復只讀，不代替使用者重選區服。
+        if CURRENT_SERVER_TARGET != "" && !VerifyLoginServerTarget(this.hwnd,CURRENT_SERVER_TARGET,1800,2,"連接前").ok
+            return false
+        fresh := this.Observe(true)
+        return GH_Same(obs.candidate,fresh.candidate) && this.FinalGuard(fresh)
+            && this.ClickVisibleCandidate(fresh)
+    }
+    CommitClick(obs,x,y) {
+        mutex := 0
+        if this.generation >= 0 && !AcquireRemoteHookGenerationGuard("RUN",this.generation,&mutex,"連接前")
+            return false
+        try {
+            if !this.FinalGuard(obs) || !this.InputQuiescent() || !GM_MarkConnectAttempt(this.hwnd)
+                return false
+            ; 持久化後即消耗此輪機會；寫入期間失焦也不補點。
+            if !this.FinalGuard(obs) || !this.InputQuiescent() || !this.Unoccluded(this.Rect(this.hwnd),this.VisibleStack()) {
+                this.sent := true
+                return false
+            }
+            this.sent := true
+            this.ClickMouse(x,y)
+            return true
+        } finally {
+            if mutex
+                ReleaseRemoteHookGenerationGuard(&mutex)
+        }
     }
 }
 

@@ -103,6 +103,14 @@ class RapidOcr {
         return [{text:"KURO GAMES"},{text:"登录",boxPoint:[{x:600,y:410},{x:680,y:410},{x:680,y:450}]}]
     }
 }
+; 帳號擷取樣例不允許進入連接流程或取得遠端操作權。
+global CURRENT_SERVER_TARGET := ""
+GM_LoginScheduleToken() => ""
+GM_MarkConnectAttempt(args*) => false
+VerifyLoginServerTarget(args*) => {ok:false}
+IsRemoteHookGenerationCurrent(args*) => false
+AcquireRemoteHookGenerationGuard(args*) => false
+ReleaseRemoteHookGenerationGuard(args*) => 0
 GetWutheringGameHwnd() => 12
 WinGetPID(args*) {
     global surfacePid

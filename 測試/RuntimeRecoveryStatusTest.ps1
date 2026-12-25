@@ -149,7 +149,7 @@ RC_ReportRuntimeState() {
     reportCalls += 1
 }
 GetRewardMonitorCompletionReason(args*) => ""
-CS_RewardAlreadySucceeded(args*) => false
+RewardMonitorPendingMatchesDisk(args*) => false
 UnmarkServerCompletedInCurrentCycle(args*) => false
 $extracted
 "@

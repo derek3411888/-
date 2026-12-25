@@ -64,7 +64,56 @@ ResetFixture() {
     testActivity := {held:false,capture:0,flags:0}, activityAfterMove := 0
     testMoves := 0
 }
+; 所有輸入包裝皆以計數器替代；不啟動遊戲、不移動實體指標。
+global CURRENT_SERVER_TARGET := "", correctServer := true
+GM_LoginScheduleToken() => "固定排程"
+GM_BeforeConnect() => true
+GM_MarkConnectAttempt(hwnd) => hwnd = 12
+VerifyLoginServerTarget(args*) => {ok:correctServer}
+IsRemoteHookGenerationCurrent(args*) => false
+AcquireRemoteHookGenerationGuard(args*) => false
+ReleaseRemoteHookGenerationGuard(args*) => 0
+class ConnectFixture extends GameConnectIo {
+    __New() {
+        this.hwnd := 12, this.pid := 42, this.token := "固定排程", this.active := 12
+        this.fresh := {candidate:{x:640,y:430,label:"点击连接"},width:1280,height:720,capturedAt:10000,
+            originX:100,originY:50,targetHwnd:12,targetX:640,targetY:430,
+            targetOriginX:100,targetOriginY:50,targetWidth:1280,targetHeight:720}
+    }
+    __Delete() => 0
+    Foreground() => this.active
+    Now() => 10000+testElapsed
+    Alive() => true
+    Observe(args*) => this.fresh
+    Rect(hwnd) => {x:100,y:50,w:1280,h:720}
+    RootAt(x,y) => 12
+    SurfaceAllowed(hwnd) => hwnd = 12
+    VisibleStack() => [{hwnd:12,rect:this.Rect(12)}]
+    InputQuiescent() => true
+    MoveMouse(x,y) => 0
+    ClickMouse(x,y) {
+        global testClicks
+        testClicks++
+    }
+}
 TestRuntime() {
+    global CURRENT_SERVER_TARGET,correctServer,GM_CONTROLLER
+    GM_CONTROLLER.managed := false
+    for fault in ["失焦","過期","暫停","停止","錯服","命令","排程","正常"] {
+        ResetFixture(), io := ConnectFixture(), correctServer := true
+        switch fault {
+            case "失焦": io.active := 13
+            case "過期": io.fresh.capturedAt := 1
+            case "暫停": testState := "PAUSE"
+            case "停止": testState := "STOP"
+            case "錯服": CURRENT_SERVER_TARGET := "Asia", correctServer := false
+            case "命令": io.generation := 42
+            case "排程": io.token := "變更"
+        }
+        io.Confirm(io.fresh), io.Confirm(io.fresh)
+        GMTest_Assert(testClicks = (fault = "正常" ? 1 : 0),"連接守門：" fault)
+        CURRENT_SERVER_TARGET := ""
+    }
     global testState,testPid,testHwnd,testWidth,testDay,testClicks,afterActivate,beforeClick,allowDayRefresh,diagnosticLogs,diagnosticLevels
     global testElapsed,foregroundMode,requestReturn,testOverlay,testActivity,activityAfterMove,testMoves
     ResetFixture(), io := RuntimeFixture(), obs := io.fresh.Clone()

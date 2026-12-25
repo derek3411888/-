@@ -65,7 +65,7 @@ try {
     io := FixtureTakeoverIo()
     Check(LauncherFreshStart_Finish("fixture",false,io).ok && io.auxAlive && io.workflowAlive && !io.reset,"internal continuation cannot stop gameplay or reset maintenance")
     paths := {targets:Map("client-win64-shipping.exe","C:\game\Client\Binaries\Win64\Client-Win64-Shipping.exe",
-        "lrmcai.exe","C:\lrmc\LRMCAI.exe"),okwwRoot:"C:\ok-ww",recorder:"C:\app\ffmpeg.exe"}
+        "lrmcai.exe","C:\lrmc\LRMCAI.exe"),recorder:"C:\app\ffmpeg.exe"}
     proc := {Name:"LRMCAI.exe",ExecutablePath:"C:\lrmc\LRMCAI.exe",CommandLine:'"C:\lrmc\LRMCAI.exe"',ProcessId:10,CreationDate:"created"}
     Check(LFW_Classify(proc,paths) = "owned","native exact configured path is owned")
     proc.ExecutablePath := "C:\other\LRMCAI.exe"
@@ -73,7 +73,7 @@ try {
     proc.ExecutablePath := ""
     Check(LFW_Classify(proc,paths) = "unknown","unreadable native identity cannot admit install")
     proc := {Name:"pythonw.exe",ExecutablePath:"C:\ok-ww\python\pythonw.exe",CommandLine:'"C:\ok-ww\python\pythonw.exe" "C:\ok-ww\main.py"'}
-    Check(LFW_Classify(proc,paths) = "owned","OKWW requires both own root and specific identity")
+    Check(LFW_Classify(proc,paths) = "unrelated","independent Python is never a cleanup target")
     proc.ExecutablePath := "C:\other\pythonw.exe"
     Check(LFW_Classify(proc,paths) = "unrelated","python name or matching command text alone is not authority")
     proc := {Name:"ffmpeg.exe",ExecutablePath:"C:\app\ffmpeg.exe",CommandLine:'"C:\app\ffmpeg.exe" "C:\video\wuthering_auto_recording_20261025_040000.mkv"'}

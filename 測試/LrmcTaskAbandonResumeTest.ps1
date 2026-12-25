@@ -6,7 +6,7 @@ try {
     $main = [IO.File]::ReadAllText((Join-Path $root 'payload\全自動.ahk'))
     $extracted = ''
     foreach ($name in @('RequestRestart','IsLrmcRunResumeReady','GetLrmcRunStateSummary',
-        'SetLrmcRunResumeReady','ClearRewardMonitorRuntimeState','IniReadSafe')) {
+        'SetLrmcRunResumeReady','ClearRewardMonitorRuntimeState','CanReplaceCompletedRewardMonitorState','IniReadSafe')) {
         $fn = [regex]::Match($main, '(?ms)^'+$name+'\([^\r\n]*\) \{.*?^\}').Value
         Assert-GMTrue ([bool]$fn) "Missing runtime function: $name"
         $extracted += "`n$fn"
@@ -15,7 +15,7 @@ try {
     Assert-GMTrue ([bool]$burst) 'Missing production task-abandon recovery branch'
     # Window inventory is external; never inspect or activate the live game.
     $burst = $burst -replace '\bWinGetTitle\(', 'TestWindowText(' -replace '\bWinGetProcessName\(', 'TestWindowText('
-    $lrmcLaunch = [regex]::Match($main, '(?ms)^lrmcCmd := .*?^Run\(lrmcCmd\)').Value
+    $lrmcLaunch = [regex]::Match($main, '(?ms)^lrmcCmd := .*?^\}').Value
     Assert-GMTrue ([bool]$lrmcLaunch) 'Missing LRMC child command builder'
     $lrmcLaunch = $lrmcLaunch -replace '\bRun\(', 'TestDispatch('
     $harness = @"
@@ -28,11 +28,27 @@ global REWARD_TASK_ABANDON_NEED_COUNT := 5, REWARD_TASK_ABANDON_WINDOW_SEC := 90
 global CRASH_RESTART_MODE := false, LAST_RESTART_REASON := "", LAST_RESTART_CODE := ""
 global LAST_RESTART_STAGE := "", LAST_RESTART_RECOVERY := "", LAST_RESTART_PROCESS_SNAPSHOT := "", LAST_RESTART_LRMC_STATE := ""
 global LAST_INPUT_ACTIVATION_BLOCKER_KIND := "", LAST_INPUT_ACTIVATION_BLOCKER_DETAIL := ""
+global REMOTE_STOP_IN_PROGRESS := false, EXITING_FROM_TRAY := false, __RESTART_IN_PROGRESS := false
+global __NEXTSERVER_RESTART := false, __CLEAN_FINAL_EXIT_REQUESTED := false
+global REMOTE_SERVER_SWITCH_PENDING := false, REMOTE_UPDATE_RESTART_NONCE := 0, dispatchCount := 0
 global restarts := 0, lastCommand := "", AhkExe := A_AhkPath
 GMTest_Run(TestTaskAbandonRecovery)
 TestTaskAbandonRecovery() {
     global CFG_FILE, REWARD_MONITOR_STATE_SECTION, livePaused, allowRecovery
     global restarts, CRASH_RESTART_MODE, LAST_RESTART_RECOVERY, LAST_RESTART_CODE, lastCommand
+    global REMOTE_STOP_IN_PROGRESS, REMOTE_SERVER_SWITCH_PENDING, REMOTE_UPDATE_RESTART_NONCE, dispatchCount
+    ; 在派送前插入遠端控制，已失效的舊流程不得喚起 LRMCAI。
+    REMOTE_STOP_IN_PROGRESS := true
+    DispatchLrmc()
+    REMOTE_STOP_IN_PROGRESS := false, REMOTE_SERVER_SWITCH_PENDING := true
+    DispatchLrmc()
+    REMOTE_SERVER_SWITCH_PENDING := false, REMOTE_UPDATE_RESTART_NONCE := 1
+    DispatchLrmc()
+    REMOTE_UPDATE_RESTART_NONCE := 0
+    GMTest_Assert(dispatchCount = 0, "停止、切服或更新中不可派送")
+    DispatchLrmc()
+    GMTest_Assert(dispatchCount = 1 && InStr(lastCommand,'\開啟LRMC.ahk"') && !InStr(lastCommand,' resume'),
+        "正常啟動只派送一次，且不帶接續參數")
     Seed()
     state := BurstState(4)
     Recover(state)
@@ -92,7 +108,8 @@ Seed() {
     IniWrite("resume",CFG_FILE,"lrmc_runtime","start_mode")
     IniWrite("fixture",CFG_FILE,REWARD_MONITOR_STATE_SECTION,"state_key")
     IniWrite("old reward",CFG_FILE,REWARD_MONITOR_STATE_SECTION,"pending_reason")
-    IniWrite("1",CFG_FILE,REWARD_MONITOR_STATE_SECTION,"completion_recorded")
+    ; 這是尚未完成、可由事故分支撤銷的領獎訊號。已提交紀錄的保護由收尾測試覆蓋。
+    IniWrite("0",CFG_FILE,REWARD_MONITOR_STATE_SECTION,"completion_recorded")
     IniWrite("20261007133731",CFG_FILE,REWARD_MONITOR_STATE_SECTION,"pending_at")
     IniWrite("1",CFG_FILE,REWARD_MONITOR_STATE_SECTION,"seen_daily_reward_success")
     IniWrite("1",CFG_FILE,REWARD_MONITOR_STATE_SECTION,"seen_no_reward")
@@ -124,7 +141,8 @@ DispatchLrmc() {
 $lrmcLaunch
 }
 TestDispatch(command) {
-    global lastCommand
+    global lastCommand, dispatchCount
+    dispatchCount += 1
     lastCommand := command
 }
 RestartAutoScript(args*) {
@@ -132,7 +150,6 @@ RestartAutoScript(args*) {
     restarts += 1
 }
 RC_IsPaused() => livePaused
-CS_RewardAlreadySucceeded(args*) => false
 WaitForSelfHealingCooldown(args*) => allowRecovery
 PrepareSelfHealingPolicy(args*) => {action:"isolated recovery",consecutive:1}
 PerformSafeSelfHealing(args*) => "no external effects in test"

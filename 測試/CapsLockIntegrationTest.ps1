@@ -91,7 +91,7 @@ WriteLog(args*) => 0
     Write-Output $result.Stdout
     Write-Output $result.Stderr
     Assert-GMEqual $result.ExitCode 0 'Caps Lock host admission gates'
-    foreach ($name in @('全自動','聲骸合成','開啟LRMC','自動開啟OKWW')) {
+    foreach ($name in @('全自動','聲骸合成','開啟LRMC')) {
         $source = Join-Path $root ('payload\' + $name + '.ahk')
         $stdout = Join-Path $context.RunRoot ($name + '.stdout.log')
         $stderr = Join-Path $context.RunRoot ($name + '.stderr.log')
@@ -104,5 +104,5 @@ WriteLog(args*) => 0
             Assert-GMTrue ($proc.ExitCode -eq 0 -and $output -notmatch '(?i)warning:|error:') "$name validation failed: $output"
         } finally { $proc.Dispose() }
     }
-    'PASS: four production entrypoints validate without running game flow'
+    'PASS: 主腳本、聲骸合成與 LRMC 入口語法驗證通過，未執行遊戲流程'
 } finally { Complete-ProjectDevelopmentPaths -Context $context }

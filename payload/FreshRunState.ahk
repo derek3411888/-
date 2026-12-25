@@ -1,5 +1,5 @@
 #Requires AutoHotkey v2.0+
-#Include CompletionSynthesis.ahk
+#Include GameMaintenance.ahk
 
 FRS_ReadSection(config, section) {
     if !FileExist(config)
@@ -10,40 +10,27 @@ FRS_ReadSection(config, section) {
     return ""
 }
 
-FRS_ArchiveAndReset(config, section, synthesisRoot, historyRoot, drained) {
-    ; Called only by the fresh main AFTER preflight cleanup and while it owns
-    ; the installation runtime mutex. No credential-bearing config snapshot.
+FRS_ArchiveAndReset(config, section, historyRoot, drained) {
+    ; 僅全新啟動會進入這裡。只歸檔本輪領獎監測區段，保留其他設定及各服完成時間。
     if !drained.Call()
-        throw Error("舊合成／LRMCAI 子程序仍存在或身分尚未確認")
+        throw Error("舊 LRMCAI 或管理腳本仍存在或身分尚未確認")
     reward := FRS_ReadSection(config,section)
-    statePath := synthesisRoot "\state.txt"
-    hadState := !!FileExist(statePath)
-    synthesis := hadState ? CS_ReadControlText(statePath) : ""
-    if reward = "" && !hadState
+    if reward = ""
         return true
     guid := Buffer(16), text := Buffer(78)
     if DllCall("ole32\CoCreateGuid","ptr",guid,"uint") != 0
         throw Error("無法建立全新循環歷史身分")
     DllCall("ole32\StringFromGUID2","ptr",guid,"ptr",text,"int",39)
     archive := historyRoot "\" A_Now "-" RegExReplace(StrGet(text),"[^A-Za-z0-9-]","")
-    DirCreate(archive)
-    CS_WriteControlText(archive "\reward-state.ini",reward)
-    CS_WriteControlText(archive "\completion-state.txt",synthesis)
-    if CS_ReadControlText(archive "\reward-state.ini") != reward
-        || CS_ReadControlText(archive "\completion-state.txt") != synthesis
+    GM_AtomicText(archive "\reward-state.ini",reward)
+    if FileRead(archive "\reward-state.ini","UTF-8") != reward
         throw Error("全新循環歷史保存回讀不一致")
-    ; Recheck both identity-bearing state and child absence at the destructive
-    ; boundary. An archive failure never erases the only copy of old evidence.
+    ; 歸檔期間若舊流程重新啟動或更新了狀態，保留現場，不能刪除更新後的資料。
     if !drained.Call() || FRS_ReadSection(config,section) != reward
-        || !!FileExist(statePath) != hadState
-        || (hadState && CS_ReadControlText(statePath) != synthesis)
         throw Error("全新循環重設前舊狀態已變更")
-    if reward != ""
-        IniDelete(config,section)
-    if hadState
-        FileDelete(statePath)
-    if FRS_ReadSection(config,section) != "" || FileExist(statePath)
+    IniDelete(config,section)
+    if FRS_ReadSection(config,section) != ""
         throw Error("全新循環重設回讀未確認")
-    CS_WriteControlText(archive "\reset-complete.txt","fresh-launch | " A_Now)
+    GM_AtomicText(archive "\reset-complete.txt","fresh-launch | " A_Now)
     return true
 }

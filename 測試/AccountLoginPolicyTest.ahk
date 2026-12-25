@@ -21,13 +21,20 @@ class LoginFixture {
     }
 }
 TestAccountLogin() {
+    ; 連接文字須唯一、完整、在圖內，且不得混入帳號驗證畫面。
+    for label in ["点击连接","點 擊 連 接"] {
+        b := LoginBlock(label,640,450)
+        GMTest_Assert(IsObject(GL_ConnectCandidate([b],1280,720)),"唯一繁簡連接按鈕")
+        for blocks in [[],[b,b],[LoginBlock("請点击连接",640,450)],[LoginBlock(label,1270,450)],[b,LoginBlock("密碼",640,300)]]
+            GMTest_Assert(!GL_ConnectCandidate(blocks,1280,720),"拒絕缺失、歧義或不安全按鈕")
+    }
     GMTest_Assert(!GL_IsAccountDialog([LoginBlock("KURO GAMES",640,680),LoginBlock("點擊連接",640,450),LoginBlock("伺服器 Asia 帳號",640,550)]),"branding on normal server login screen must not trap server selection")
     for label in ["登录","登入","登 錄"] {
         c := GL_Classify(LoginBlocks(label),1280,720)
         GMTest_Assert(IsObject(c) && c.x = 640 && c.y = 430,"exact login label in KURO account dialog is actionable")
     }
     GMTest_Assert(!GL_Classify([LoginBlock("登录",640,430)],1280,720),"unrelated login text cannot authorize game input")
-    GMTest_Assert(!GL_Classify(LoginBlocks("點擊連接"),1280,720),"normal server connection still follows server-selection and F11 flow")
+    GMTest_Assert(!GL_Classify(LoginBlocks("點擊連接"),1280,720),"一般連接按鈕不得由帳號登入流程點擊")
     for word in ["重新登入說明","取消登入","登录失败","登录中"]
         GMTest_Assert(!GL_Classify(LoginBlocks(word),1280,720),"substring matches are not login buttons")
     blocks := LoginBlocks(), blocks.Push(LoginBlock("登入",680,500))

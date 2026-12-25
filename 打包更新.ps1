@@ -126,15 +126,19 @@ function Get-GameMaintenancePayloadFiles {
     return @('GameMaintenance.ahk', 'GameMaintenancePolicy.ahk', 'GameMaintenanceHost.ahk', 'GameStableLaunch.ahk',
         'GameUpdateAdapters.ahk', 'GameUpdateOcrPolicy.ahk', 'GameHotfixRecovery.ahk', 'GameHotfixRuntime.ahk',
         'GameAccountLogin.ahk', 'GameAccountLoginRuntime.ahk', 'GameMaintenanceWorker.exe', 'LauncherMaintenance.exe', 'GameMaintenanceWorker.ps1',
-        'RemoteUpdateRestart.ahk', 'RemoteRestartDrain.ahk', 'CompletionSynthesis.ahk',
-        'CompletionSynthesisRuntime.ahk', 'SynthesisCompletionChild.ahk', 'SynthesisCountPolicy.ahk', 'FreshRunState.ahk', 'FreshLaunchIntent.ahk', 'FreshMaintenanceState.ahk',
+        'RemoteUpdateRestart.ahk', 'RemoteRestartDrain.ahk', '開啟LRMC.ahk',
+        'FreshRunState.ahk', 'FreshLaunchIntent.ahk', 'FreshMaintenanceState.ahk',
         'GameMaintenanceNotice.ps1', 'GameInstallDiscovery.ps1',
         'PerformanceTelemetryWorker.exe', 'RuntimeUtilities.exe', 'BootstrapAssets.exe',
         'NativeRuntimeUtilities.ahk', 'NativeBootstrapAssets.ahk')
 }
 
 function Get-PayloadZipExcludes {
+    # 獨立工具的原始碼留在開發區；自動流程只需要登入與 LRMCAI 的模組。
     return @('.dev-runtime/*', '.superpowers/*', 'node_modules/*', 'config/*', 'docs/*',
+        '聲骸合成.ahk','CompletionSynthesis.ahk','CompletionSynthesisRuntime.ahk','SynthesisCompletionChild.ahk',
+        'SynthesisCountPolicy.ahk','SynthesisMenuRecovery.ahk','SynthesisMenuRuntime.ahk',
+        '自動開啟OKWW.ahk','OkwwInstalledLaunch.ahk','OkwwOcrTextMatchers.ahk',
         'fixtures/*', 'test/*', 'tests/*', '測試/*', 'log/*', '.env', '.env.*',
         '*.log', 'temp*.png', 'ue4crash*.png', 'menu*.png', '*.tmp', '*.new', '*.partial')
 }
@@ -267,7 +271,7 @@ $payloadSource = Get-Content -LiteralPath 'payload\全自動.ahk' -Raw -Encoding
 $runtimeSources = @(
     '打包啟動器.ahk', 'LauncherProcessCleanupPolicy.ahk', 'LauncherStartupGuard.ahk',
     'payload\全自動.ahk', 'payload\開啟LRMC.ahk',
-    'payload\自動開啟OKWW.ahk', 'payload\聲骸合成.ahk',
+    'payload\GameAccountLogin.ahk', 'payload\GameAccountLoginRuntime.ahk',
     'payload\RecordingFinalizeWorker.ahk', 'payload\RemoteControlFirestore.ahk',
     'payload\RewardMonitorIncidentPolicy.ahk'
 )
@@ -348,9 +352,6 @@ Invoke-AhkValidate $payloadRuntime '測試\SelfHealingPolicyTest.ahk' '自動修
 Invoke-AhkTest $payloadRuntime '測試\SelfHealingPolicyTest.ahk' '自動修復策略回歸測試'
 Invoke-AhkValidate $payloadRuntime '測試\GameReadyLoadingGracePolicyTest.ahk' '遊戲載入寬限策略測試語法 validate'
 Invoke-AhkTest $payloadRuntime '測試\GameReadyLoadingGracePolicyTest.ahk' '遊戲載入寬限策略回歸測試'
-Invoke-AhkValidate $payloadRuntime 'payload\自動開啟OKWW.ahk' 'OKWW manager AHK validate'
-Invoke-AhkValidate $payloadRuntime '測試\OKWW自動戰鬥OCR判斷測試.ahk' 'OKWW OCR 回歸測試語法 validate'
-Invoke-AhkTest $payloadRuntime '測試\OKWW自動戰鬥OCR判斷測試.ahk' 'OKWW OCR 回歸測試'
 Invoke-AhkValidate $payloadRuntime '測試\伺服器名稱與切服判斷測試.ahk' '伺服器名稱回歸測試語法 validate'
 Invoke-AhkTest $payloadRuntime '測試\伺服器名稱與切服判斷測試.ahk' '伺服器名稱與切服回歸測試'
 Invoke-AhkValidate $payloadRuntime '測試\伺服器登入標籤OCR影像測試.ahk' '伺服器登入標籤 OCR 實機影像測試語法 validate'
@@ -472,7 +473,6 @@ Write-Host '建立 payload.zip…'
 New-FilteredZip 'payload' 'payload.zip' (Get-PayloadZipExcludes)
 Assert-ZipContains 'payload.zip' (Get-GameMaintenancePayloadFiles)
 Assert-ZipContains 'payload.zip' @('ScriptRestartHandoff.ahk', 'ScriptRestartWorker.ahk', 'InstallStartupLock.ahk', 'RestartRecovery.ahk')
-Assert-ZipContains 'payload.zip' @('SynthesisMenuRecovery.ahk', 'SynthesisMenuRuntime.ahk')
 Assert-ZipContains 'payload.zip' @(
     '全自動.ahk', '全自動鋤地.exe', 'RemoteControlFirestore.ahk',
     'RemoteControlSelfHost.ahk', 'InteractiveDesktopGuard.ahk', 'ForegroundBlockerPolicy.ahk',

@@ -18,13 +18,17 @@ try {
     Assert-GMTrue ($required -contains 'FreshRunState.ahk') 'fresh state reset module must be required in release payload'
     Assert-GMTrue ($required -contains 'FreshLaunchIntent.ahk') 'fresh intent module must be required in release payload'
     Assert-GMTrue ($required -contains 'FreshMaintenanceState.ahk') 'fresh maintenance history module must be required in release payload'
-    foreach ($name in @('GameMaintenance.ahk','GameMaintenancePolicy.ahk','GameMaintenanceHost.ahk','GameStableLaunch.ahk','GameUpdateAdapters.ahk','GameUpdateOcrPolicy.ahk','GameAccountLogin.ahk','GameAccountLoginRuntime.ahk','GameMaintenanceWorker.exe','GameMaintenanceWorker.ps1','GameMaintenanceNotice.ps1','GameInstallDiscovery.ps1','RemoteUpdateRestart.ahk','RemoteRestartDrain.ahk','CompletionSynthesis.ahk','CompletionSynthesisRuntime.ahk','SynthesisCompletionChild.ahk','SynthesisCountPolicy.ahk')) {
+    foreach ($name in @('GameMaintenance.ahk','GameMaintenancePolicy.ahk','GameMaintenanceHost.ahk','GameStableLaunch.ahk','GameUpdateAdapters.ahk','GameUpdateOcrPolicy.ahk','GameAccountLogin.ahk','GameAccountLoginRuntime.ahk','GameMaintenanceWorker.exe','GameMaintenanceWorker.ps1','GameMaintenanceNotice.ps1','GameInstallDiscovery.ps1','RemoteUpdateRestart.ahk','RemoteRestartDrain.ahk','開啟LRMC.ahk')) {
         Assert-GMTrue ($required -contains $name) "required new payload file: $name"
         Assert-GMTrue (Test-Path -LiteralPath (Join-Path $context.ProjectRoot "payload\$name")) "source exists: $name"
     }
     $source = Join-Path $context.RunRoot 'payload'
     $archive = Join-Path $context.RunRoot 'payload-test.zip'
+    # 舊安裝或本機開發資料可能仍留著管理器；即使檔案存在，新包也不可帶入。
     $forbidden = @('config/game-maintenance/state.ini','config/credential.dat','docs/plan.md','fixtures/notice.json',
+        '聲骸合成.ahk','CompletionSynthesis.ahk','CompletionSynthesisRuntime.ahk','SynthesisCompletionChild.ahk',
+        'SynthesisCountPolicy.ahk','SynthesisMenuRecovery.ahk','SynthesisMenuRuntime.ahk',
+        '自動開啟OKWW.ahk','OkwwInstalledLaunch.ahk','OkwwOcrTextMatchers.ahk',
         'tests/example.ahk','test/example.js','測試/fixture.ps1','.superpowers/ledger.md','.dev-runtime/private.log',
         'node_modules/module/index.js','log/old.log','.env','.env.local','temp-capture.png','temp.tmp','run.partial','staging.new')
     foreach ($name in ($required + $forbidden + @('RuntimeFilePaths.ahk','icon_main.png','plugin/license.txt'))) {

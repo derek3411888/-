@@ -6,18 +6,18 @@ try {
     . (Join-Path $root 'payload\GameMaintenanceWorker.ps1')
     $session=Join-Path $context.RunRoot 'fixture'
     [IO.Directory]::CreateDirectory($session) | Out-Null
-    [IO.File]::WriteAllText((Join-Path $session 'Wuthering Waves.exe'),'not-executable fixture; launch is mocked')
+    [IO.File]::WriteAllText((Join-Path $session 'launcher.exe'),'not-executable fixture; launch is mocked')
     $snapshotPath=Join-Path $session 'snapshot.ini'
     $now=[DateTimeOffset]::FromUnixTimeMilliseconds(10000)
     $notice=[pscustomobject]@{outcome='ok';checkedAt=$now.ToString('o');errorCode='';errorDetail='';notice=[pscustomobject]@{
         eventId='fixture-global-1';revisionHash='r1';gameVersion='9.9';startsAtUtc=[DateTimeOffset]::FromUnixTimeMilliseconds(1000).ToString('o');expectedOpenAtUtc=$now.ToString('o');sourceUrl='https://wutheringwaves.kurogames.com/zh-tw/main/news/detail/1';sourceState='verified'}}
-    $install=[pscustomobject]@{provider='kuro';appId=0;gameRoot=$session;launcherPath=(Join-Path $session 'launcher.exe');fingerprint='fixture';evidence=@('installation-files-verified');checkedAtUtc=$now.ToString('o')}
+    $install=[pscustomobject]@{provider='kuro';appId=0;gameRoot=$session;launcherPath=(Join-Path $session 'launcher.exe');fingerprint='fixture';evidence=@('installation-files-verified','kuro-games-aki');checkedAtUtc=$now.ToString('o')}
     $observation=[pscustomobject]@{phase='game_running';gamePid=44;gamePath=(Join-Path $session 'Client\Binaries\Win64\Client-Win64-Shipping.exe');bytesDone='';bytesTotal='';progressPercent='';detail='';errorCode='';lastProgressAtUtc=''}
     $snapshot=ConvertTo-GMWorkerSnapshot @{requestId='integration';generation=1} 1 $notice $install $observation $now
     Write-GMSnapshot $snapshotPath $snapshot $session
     $source=[IO.File]::ReadAllText((Join-Path $root 'payload\GameMaintenanceHost.ahk'))
     $functions=@()
-    foreach($name in @('GM_Init','GM_ResumeStoppedTaskAtStartup','GMHost_ReadExplicitResumeIntent','GMHost_ReadInput','GM_MarkF11Attempt','GMHost_ScheduleKey','GM_WaitForLoginGate','GM_PrepareOkwwEntry','GM_StartLauncherFlow','GMHost_StableIntent','GMHost_RunStableEntry','GMHost_StableStartupAlive','GMHost_RecheckStableDay','GMHost_JsonQuote','GMHost_WriteRequest')) {
+    foreach($name in @('GM_Init','GM_ResumeStoppedTaskAtStartup','GMHost_ReadExplicitResumeIntent','GMHost_ReadInput','GM_MarkConnectAttempt','GMHost_ScheduleKey','GM_WaitForLoginGate','GM_BeforeConnect','GM_StartLauncherFlow','GMHost_StableIntent','GMHost_RunStableEntry','GMHost_StableStartupAlive','GMHost_RecheckStableDay','GMHost_JsonQuote','GMHost_WriteRequest')) {
         $match=[regex]::Match($source,'(?ms)^'+$name+'\([^\r\n]*\) \{.*?(?=^\w+\([^\r\n]*\) \{|\z)')
         if(-not $match.Success){throw "Missing host function: $name"}
         $functions+= if($name -eq 'GMHost_WriteRequest'){$match.Value.Replace('GMHost_WriteRequest(c,force := false)', 'TestActualWriteRequest(c,force := false)')}else{$match.Value}
@@ -31,12 +31,14 @@ try {
 #Include $root\payload\GameStableLaunch.ahk
 global GM_CONTROLLER := 0, GM_ROOT := "$session", GM_NOW := 200000000, RC_LAST_NONCE := 1
 global REMOTE_STOP_IN_PROGRESS := false, __CLEAN_FINAL_EXIT_REQUESTED := false, WUTHERING_STARTUP_WAIT_SEC := 1, GM_LAUNCH_CALLS := 0, GM_GATE_CALLS := 0
-global GM_PAUSE := false, GM_CYCLE := "fixture", GM_OKWW_KEY := "44|100|12|fixture", GM_OBSERVES := 0, GM_GAME_HWND := 12
+global GM_PAUSE := false, GM_CYCLE := "fixture", GM_GAME_KEY := "44|100|12|fixture", GM_GAME_HWND := 12
+global REMOTE_SERVER_SWITCH_PENDING := false, REMOTE_UPDATE_RESTART_NONCE := 0, __RESTART_IN_PROGRESS := false, EXITING_FROM_TRAY := false
 global RC_REMOTE_DESIRED_STATE := "RUN", RC_CFG_PATH := "$session\resume-config.ini", GM_RESUME_DISK := 0
 global RC_STARTUP_PENDING_COMMAND := "", RC_PENDING_COMMAND_CLAIM := "", RC_ACTIVE_STOP_ACK := ""
 GMTest_Run(TestActualHostInput)
 TestActualHostInput() {
-    global GM_CONTROLLER, GM_NOW, GM_ROOT, GM_PAUSE, GM_CYCLE, GM_OKWW_KEY, GM_OBSERVES, GM_GAME_HWND, GM_LAUNCH_CALLS, GM_GATE_CALLS
+    global REMOTE_SERVER_SWITCH_PENDING, REMOTE_UPDATE_RESTART_NONCE
+    global GM_CONTROLLER, GM_NOW, GM_ROOT, GM_PAUSE, GM_CYCLE, GM_GAME_KEY, GM_GAME_HWND, GM_LAUNCH_CALLS, GM_GATE_CALLS
     cfg := GM_ROOT "\config.ini"
     old := GM_CopyState(GMTest_State()), old.expectedOpenAt := 10000
     GM_SaveJournal(GM_ROOT "\state.ini",old)
@@ -67,41 +69,50 @@ TestActualHostInput() {
     c.state := GM_CopyState(GMTest_State()), c.state.actionId := "fixture-action", c.state.actionStage := "observed"
     c.clockUnstableAt := 0, c.lastUtcMs := GM_NOW, c.managed := true, c.loginScheduleKey := "fixture|Asia", c.observation := 0
     c.snapshot["notice"]["expectedOpenAtUtcMs"] := "20000", c.snapshot["notice"]["revision"] := "r2"
-    GMTest_Assert(!GM_MarkF11Attempt(12) && c.f11GateBlocked && !c.state.f11InputAttempted,"actual final input guard blocks extension after handoff before durable key intent")
+    GMTest_Assert(!GM_MarkConnectAttempt(12) && !c.state.f11InputAttempted,"actual final input guard blocks extension after handoff before durable key intent")
     c.snapshot := GM_ReadWorkerSnapshot("$snapshotPath","integration",0,GM_NOW,GM_ROOT)
     GM_PAUSE := true
-    GMTest_Assert(!GM_MarkF11Attempt(12) && c.f11GateBlocked,"actual final input guard honors latest PAUSE")
+    GMTest_Assert(!GM_MarkConnectAttempt(12) && !c.state.f11InputAttempted,"actual final input guard honors latest PAUSE")
     GM_PAUSE := false, GM_CYCLE := "next-cycle"
-    GMTest_Assert(!GM_MarkF11Attempt(12) && c.f11GateBlocked,"actual final input guard requires cross-day reconciliation")
+    GMTest_Assert(!GM_MarkConnectAttempt(12) && !c.state.f11InputAttempted,"actual final input guard requires cross-day reconciliation")
     GM_CYCLE := "fixture", c.clockUnstableAt := GM_NOW + 1
-    GMTest_Assert(!GM_MarkF11Attempt(12) && c.f11GateBlocked,"actual final input guard honors clock recheck")
+    GMTest_Assert(!GM_MarkConnectAttempt(12) && !c.state.f11InputAttempted,"actual final input guard honors clock recheck")
     c.clockUnstableAt := 0
     GM_GAME_HWND := 0
-    GMTest_Assert(!GM_MarkF11Attempt(12) && c.f11GateBlocked,"actual final guard rejects vanished selected game despite cached worker process evidence")
+    GMTest_Assert(!GM_MarkConnectAttempt(12) && !c.state.f11InputAttempted,"actual final guard rejects vanished selected game despite cached worker process evidence")
     GM_GAME_HWND := 12
-    GMTest_Assert(GM_MarkF11Attempt(12),"actual final input guard durably records permitted attempt")
+    ; 正確遊戲仍在，但輸入目標已換成別的 HWND 時，不得借用原遊戲的授權。
+    GMTest_Assert(!GM_MarkConnectAttempt(99) && !c.state.f11InputAttempted,"連接目標必須就是已驗證的遊戲視窗")
+    GMTest_Assert(GM_MarkConnectAttempt(12),"actual final input guard durably records permitted attempt")
     saved := GM_LoadJournal(c.journalPath)
-    GMTest_Assert(saved.f11InputAttempted && saved.f11OkwwIdentity = GM_OKWW_KEY,"exact original OKWW identity survives restart")
-    GMTest_Assert(!GM_MarkF11Attempt(12),"actual final input guard cannot duplicate persisted attempt")
+    GMTest_Assert(saved.f11InputAttempted && saved.f11OkwwIdentity = GM_GAME_KEY,"已保存的是遊戲身分，不是其他程式視窗")
+    GMTest_Assert(!GM_MarkConnectAttempt(12),"actual final input guard cannot duplicate persisted attempt")
+    ; 舊版持久化欄位仍須阻止重複輸入；平日和遠端恢復只以目前遊戲與即時意圖為準。
+    c.managed := false, c.stableGateDay := 0, c.state.phase := "READY"
+    c.state.cancelled := true
+    GMTest_Assert(!GM_BeforeConnect() && !GM_MarkConnectAttempt(12),"停止後連接前置與最後一刻都必須拒絕")
+    c.state.cancelled := false, GM_PAUSE := true
+    GMTest_Assert(!GM_MarkConnectAttempt(12),"平日連接尊重暫停")
+    GM_PAUSE := false
+    GMTest_Assert(GM_BeforeConnect() && GM_MarkConnectAttempt(12),"已就緒後的獨立重新登入可驗證原遊戲")
+    GMTest_Assert(!GM_MarkConnectAttempt(99),"平日也拒絕不同的遊戲視窗")
+    ; 命令已受理、交接計時器還沒執行的空檔，也不能再把舊服點進去。
+    REMOTE_SERVER_SWITCH_PENDING := true
+    GMTest_Assert(!GM_MarkConnectAttempt(12),"已受理的切服先於連接點擊")
+    REMOTE_SERVER_SWITCH_PENDING := false, REMOTE_UPDATE_RESTART_NONCE := 88
+    GMTest_Assert(!GM_MarkConnectAttempt(12),"等待重啟時不得再登入")
+    REMOTE_UPDATE_RESTART_NONCE := 0
     c.worker := {pid:1,outputPath:GM_ROOT "\missing-snapshot.ini"}, c.workerFailure := "", c.loadError := ""
     c.observation := {phase:"game_ready",stable:true,identityVerified:true,observedAt:GM_NOW}
-    GMTest_Assert(GM_PrepareOkwwEntry() = "resumed" && GM_OBSERVES = 1,"actual host returns distinct resume before manager startup")
-    c.state.cancelled := true
-    GMTest_Assert(GM_PrepareOkwwEntry() = "stop","STOP wins over resume")
-    mainSource := FileRead("$root\payload\全自動.ahk","UTF-8")
-    begin := InStr(mainSource,"StartOKWWFlowWithLocalRecovery(isRestart, entryStage :=")
-    GMTest_Assert(InStr(mainSource,"maintenanceEntry := GM_PrepareOkwwEntry()",false,begin) < InStr(mainSource,"firstResult := StartOKWWFlow(isRestart)",false,begin),"production manager starts only after distinct resume gate")
     c.state.cancelled := false, c.state.desiredState := "RUN", c.maintenancePolicy := "skip_update_day"
-    c.install := {identityVerified:true,gameRoot:GM_ROOT}, GM_GAME_HWND := 0
-    GMTest_Assert(GM_StartLauncherFlow().ok && GM_LAUNCH_CALLS = 1,"actual host uses stable wrapper once without managed updater")
+    GMTest_Assert(c.install.kuroGames,"安裝辨識須保留庫洛共用啟動器標記")
+    GM_GAME_HWND := 0
+    GMTest_Assert(GM_StartLauncherFlow().ok && GM_LAUNCH_CALLS = 1,"平日只能交給官方啟動器一次，不進入更新模式")
     GMTest_Assert(GM_StartLauncherFlow().ok && GM_LAUNCH_CALLS = 1,"actual host keeps existing matching game")
-    rejected := false
-    try GMHost_RunStableEntry(c,GM_ROOT "\Wuthering Waves.exe","-krqlv=hd -extra")
-    catch
-        rejected := true
-    GMTest_Assert(rejected && GM_LAUNCH_CALLS = 1,"actual host rejects arguments outside the package allowlist before Run")
+    GMTest_Assert(!GMHost_RunStableEntry(c,c.install.launcherPath,'"' c.install.launcherPath '" --game Aki -extra')
+        && GM_LAUNCH_CALLS = 1,"正式入口不可轉送額外參數")
     GM_PAUSE := true
-    GMTest_Assert(GMHost_StableIntent(c) = "PAUSE" && !GMHost_RunStableEntry(c,"unused"),"actual last-moment PAUSE denies side effect without pretending STOP")
+    GMTest_Assert(GMHost_StableIntent(c) = "PAUSE" && !GMHost_RunStableEntry(c,"unused",""),"actual last-moment PAUSE denies side effect without pretending STOP")
     GM_PAUSE := false, c.state.desiredState := "STOP"
     GMTest_Assert(!GM_StartLauncherFlow().ok && GM_LAUNCH_CALLS = 1,"actual STOP never launches or falls through to updater")
     c.state.desiredState := "RUN", GM_GAME_HWND := 0
@@ -197,8 +208,8 @@ GM_WaitForStartupGate() {
 RC_ReportRuntimeState() => 0
 GMHost_RunLauncher(path,command) {
     global GM_LAUNCH_CALLS, GM_GAME_HWND, GM_ROOT
-    GMTest_Assert(path = GM_ROOT "\Wuthering Waves.exe","actual host launch resolves verified original wrapper")
-    GMTest_Assert(command = '"' path '" -krqlv=hd',"actual host quotes original entry and appends HD argument")
+    GMTest_Assert(path = GM_ROOT "\launcher.exe","正式入口必須使用庫洛啟動器")
+    GMTest_Assert(command == '"' path '" --game Aki',"只允許鳴潮專用參數")
     GM_LAUNCH_CALLS++, GM_GAME_HWND := 12
 }
 GM_RunManagedUpdate() => GMTest_Assert(false,"retired managed updater must not run")
@@ -234,11 +245,12 @@ GMHost_ReconcileSchedule(args*) => {runCycle:"fixture",targetServer:"Asia",allCo
 GMHost_RestoreScheduledTarget(args*) => true
 GMHost_WriteRequest(args*) => 0
 GMHost_AdapterAccepted(args*) => false
-GMHost_LauncherStartReady(args*) => false
-GMHost_OkwwIdentity(args*) {
-    global GM_OKWW_KEY
-    return GM_OKWW_KEY
-}
+GMHost_LauncherStartReady(install) => install.launcherPath = GM_ROOT "\launcher.exe"
+GMHost_ReadKuroObservation() => {kind:"unknown"}
+GMHost_PlayStableEntry(*) => false
+GMHost_GameIdentityKey(hwnd) => hwnd = GM_GAME_HWND ? GM_GAME_KEY : ""
+GetWutheringGameHwnd() => GM_GAME_HWND
+GM_GameMaintenanceProbe(args*) => false
 GMHost_GetManagedGameHwnd() {
     global GM_GAME_HWND
     return GM_GAME_HWND
@@ -246,14 +258,6 @@ GMHost_GetManagedGameHwnd() {
 IsLoginScreenByOcr(args*) => false
 TrySelectScheduledServer(args*) => false
 WaitEscMenuOCR(args*) => false
-GMHost_ObserveWaitingGame() {
-    global GM_OBSERVES
-    GM_OBSERVES += 1
-}
-FindBestOkwwFinalWindow(&title,a,b,d,&count) {
-    count := 1
-    return 12
-}
 WriteLog(args*) => 0
 $extracted
 "@

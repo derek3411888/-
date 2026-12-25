@@ -8,18 +8,18 @@ AssertEqual(actual, expected, description) {
 }
 
 try {
-    first := SelfHealBuildPolicy("OKWW_F11_SEND_FAILED", "OKWW快捷鍵", "", 0, -1)
+    first := SelfHealBuildPolicy("LRMCAI_START_FAILED", "LRMC 啟動", "", 0, -1)
     AssertEqual(first.consecutive, 1, "首次錯誤")
     AssertEqual(first.cooldownSec, 0, "首次不延遲")
-    AssertEqual(first.category, "okww", "OKWW 分類")
+    AssertEqual(first.category, "lrmc", "LRMC 分類")
     AssertEqual(first.circuitOpen, false, "首次不熔斷")
 
-    second := SelfHealBuildPolicy("OKWW_F11_SEND_FAILED", "OKWW快捷鍵",
+    second := SelfHealBuildPolicy("LRMCAI_START_FAILED", "LRMC 啟動",
         first.fingerprint, first.consecutive, 5000)
     AssertEqual(second.consecutive, 2, "同錯誤連續計數")
     AssertEqual(second.cooldownSec, 15, "第二次退避")
 
-    fourth := SelfHealBuildPolicy("OKWW_F11_SEND_FAILED", "OKWW快捷鍵",
+    fourth := SelfHealBuildPolicy("LRMCAI_START_FAILED", "LRMC 啟動",
         second.fingerprint, 3, 60000)
     AssertEqual(fourth.consecutive, 4, "第四次連續計數")
     AssertEqual(fourth.cooldownSec, 300, "第四次熔斷冷卻")

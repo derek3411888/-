@@ -7,7 +7,8 @@ try {
     $actual=[regex]::Match($source,'(?ms)^EnsureWutheringRunning\(\) \{.*?(?=^LaunchWutheringGameFlowAfterUpdate\()').Value
     if(-not $actual){throw 'Missing game start entry'}
     $boot=[regex]::Match($source,'(?ms)^if \(gate.mode = "managed_update"\) \{\r?\n    managedUpdateResult.*?(?=^WriteStep\("鳴潮檢查")').Value
-    $ready=[regex]::Match($source,'(?ms)^GM_MarkReady\(\)\r?\n(.*?)(?=^; 5\))').Groups[1].Value
+    # 只擷取主畫面通過後的維護通知區段，避免依賴隨流程刪減變動的註解編號。
+    $ready=[regex]::Match($source,'(?ms)^GM_MarkReady\(\)\r?\n(if \(gate.mode = "managed_update"\) \{.*?^\})').Groups[1].Value
     if(-not $boot -or -not $ready){throw 'Missing main launcher/recording orchestration'}
     $testPath=Join-Path $context.RunRoot 'launcher-only-host.ahk'
     $harness=@"

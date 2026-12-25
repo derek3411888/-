@@ -1,18 +1,24 @@
 #Requires AutoHotkey v2.0
-; Calls the publisher's original signed wrapper in the verified installation.
-; No replacement loader, shipping-binary launch, Steam/auth or anti-cheat bypass.
+#Include GameUpdateAdapters.ahk
+
+; 平日只啟動已驗證的 Steam 或庫洛啟動器。原始捷徑僅供辨識，不轉送其命令列。
 GM_StableLaunch(install,hooks,timeoutMs := 30000) {
     if !GM_Value(install,"identityVerified",false) || GM_Value(install,"gameRoot","") = ""
         return {ok:false,errorCode:"INSTALL_IDENTITY_UNVERIFIED",detail:"無法確認原設定對應的安裝目錄；不猜測遊戲入口"}
-    path := RTrim(install.gameRoot,"\") "\Wuthering Waves.exe"
-    if !hooks.Exists.Call(path)
-        return {ok:false,errorCode:"GAME_ENTRY_MISSING",detail:"原廠遊戲入口不存在；請先完成遊戲安裝／更新"}
-    launched := false, selectedPackage := "", deadline := hooks.Now.Call()+timeoutMs, graceUsed := false
+    path := GM_Value(install,"launcherPath","")
+    if path = "" || !hooks.Exists.Call(path)
+        return {ok:false,errorCode:"GAME_ENTRY_MISSING",detail:"找不到已確認的遊戲啟動器，請檢查鳴潮入口"}
+    try command := GMU_BuildLaunchCommand(install)
+    catch
+        return {ok:false,errorCode:"INVALID_LAUNCHER_IDENTITY",detail:"啟動器身分或遊戲編號不符，停止啟動"}
+    launched := false, played := false, lastPlay := 0, nextProbe := 0
+    deadline := hooks.Now.Call()+timeoutMs, graceUsed := false
     loop {
         intent := GM_StableIntent(hooks)
         if intent = "STOP"
             return {ok:false,errorCode:"STOPPED",detail:"收到停止；不再次啟動"}
         if intent = "PAUSE" {
+            lastPlay := 0
             pausedAt := hooks.Now.Call()
             hooks.Wait.Call(250)
             deadline += Max(0,hooks.Now.Call()-pausedAt)
@@ -29,41 +35,46 @@ GM_StableLaunch(install,hooks,timeoutMs := 30000) {
         if GM_StableIntent(hooks) != "RUN"
             continue
         if ready
-            return {ok:true,errorCode:"",package:selectedPackage,detail:"同一安裝遊戲視窗已存在；登入與主畫面另行驗證"}
+            return {ok:true,errorCode:"",detail:"同一安裝遊戲視窗已存在；登入與主畫面另行驗證"}
         if !launched {
             try {
-                choice := GM_StablePackageChoice(install,hooks)
-                if GM_StableIntent(hooks) != "RUN"
-                    continue
-                if choice.ok && hooks.HasOwnProp("ReportPackage")
-                    hooks.ReportPackage.Call(choice.detail)
-                if GM_StableIntent(hooks) != "RUN"
-                    continue
-                if hooks.HasOwnProp("BeforeLaunch") {
+                if !hooks.Launch.Call(path,command) {
+                    if GM_StableIntent(hooks) != "RUN"
+                        continue
+                    return {ok:false,errorCode:"GAME_ENTRY_REJECTED",detail:"啟動器驗證未通過，不改用遊戲本體"}
+                }
+            } catch as err
+                return {ok:false,errorCode:"GAME_ENTRY_FAILED",detail:"啟動器啟動失敗：" err.Message}
+            launched := true, deadline := hooks.Now.Call()+timeoutMs
+        } else if install.provider = "kuro" && !played && hooks.Now.Call() >= nextProbe {
+            ; Steam 自行派送遊戲。庫洛若停在啟動器，只允許連續兩次同視窗、同位置的「進入遊戲」。
+            ; 沒有遊戲視窗就不能當成登入成功，也不自動執行下載、更新或確認。
+            observed := hooks.ReadKuro.Call()
+            tick := hooks.Now.Call(), nextProbe := tick+1000
+            if GM_StableIntent(hooks) != "RUN" || hooks.Ready.Call() {
+                lastPlay := 0
+                continue
+            }
+            kind := GM_Value(observed,"kind","")
+            if kind = "play" && IsObject(observed.button) && GM_Value(observed,"identityVerified",false) {
+                lastPlay := GMU_ConfirmMaintenance(lastPlay,GM_StableButtonSample(observed),tick,String(tick))
+                if lastPlay.confirmed {
                     gate := hooks.BeforeLaunch.Call()
                     if !gate.ok
                         return gate
+                    if !hooks.Play.Call(observed) {
+                        lastPlay := 0
+                        if GM_StableIntent(hooks) != "RUN" || hooks.Ready.Call()
+                            continue
+                        return {ok:false,errorCode:"KURO_INPUT_UNVERIFIED",detail:"無法確認啟動器前景或按鈕，停止點擊"}
+                    }
+                    played := true, deadline := hooks.Now.Call()+timeoutMs
                 }
-                if GM_StableIntent(hooks) != "RUN"
-                    continue
-                ; Inventory can take time. Reuse a window that appeared while
-                ; reading disk rather than launching an additional instance.
-                ready := hooks.Ready.Call()
-                if GM_StableIntent(hooks) != "RUN"
-                    continue
-                if ready
-                    return {ok:true,errorCode:"",package:"",detail:"資源檢查期間已出現同一安裝遊戲視窗；沿用既有視窗，登入與主畫面另行驗證"}
-                if !choice.ok
-                    return choice
-                selectedPackage := choice.package
-                if !hooks.Launch.Call(path,"-krqlv=" selectedPackage) {
-                    if GM_StableIntent(hooks) != "RUN"
-                        continue
-                    return {ok:false,errorCode:"GAME_ENTRY_REJECTED",detail:"原廠入口啟動未被接受；不重複啟動"}
-                }
-            } catch as err
-                return {ok:false,errorCode:"GAME_ENTRY_FAILED",detail:"原廠入口啟動失敗：" err.Message}
-            launched := true, deadline := hooks.Now.Call()+timeoutMs
+            } else {
+                lastPlay := 0
+                if InStr(",login_required,error,update,download,resume,launcher_update,launcher_restart,","," kind ",",true)
+                    return {ok:false,errorCode:"KURO_MANUAL_ACTION",detail:"官方啟動器需要登入或更新，請先手動處理"}
+            }
         }
         if hooks.Now.Call() >= deadline {
             if !graceUsed && hooks.HasOwnProp("StartupAlive") && hooks.StartupAlive.Call() {
@@ -77,69 +88,10 @@ GM_StableLaunch(install,hooks,timeoutMs := 30000) {
     }
 }
 
-; The fallback is a preflight choice, not repeated game launches. A crash,
-; missing window or access-denied result is never evidence of a missing bundle.
-GM_StablePackageChoice(install,hooks) {
-    state := GM_StableProbePackage(hooks,"hd")
-    if state != "missing"
-        return {ok:true,package:"hd",detail:"資源包 HD | -krqlv=hd | " (state = "present" ? "已找到 HD 資源" : "資源狀態未確認；維持預設，不猜測缺包")}
-    ; Steam 3.7 is officially HD-only. Enable future graded Steam support only
-    ; after its new official-launcher installation contract has been verified.
-    if GM_Value(install,"provider","") = "kuro" {
-        for tier in ["sd","uhd"] {
-            if GM_StableIntent(hooks) != "RUN"
-                break
-            if GM_StableProbePackage(hooks,tier) = "present"
-                return {ok:true,package:tier,detail:"HD 資源目錄未安裝；改用已找到的 " StrUpper(tier) " | -krqlv=" tier}
-        }
-    }
-    return {ok:false,errorCode:"GAME_PACKAGE_MISSING",detail:"確認 HD 資源目錄未安裝，且沒有可確認支援且已安裝的替代包；請由啟動器修復／安裝遊戲資源，不盲試其他參數"}
-}
-
-GM_StableProbePackage(hooks,tier) {
-    try {
-        if hooks.HasOwnProp("PackageState") {
-            state := hooks.PackageState.Call(tier)
-            return state = "present" || state = "missing" ? state : "unknown"
-        }
-    }
-    return "unknown"
-}
-
-; Read only known package directories. Shared Content\Paks is NOT an SD pack.
-; Only ERROR_FILE/PATH_NOT_FOUND proves absence; inaccessible, reparse, empty,
-; incomplete and future layouts stay unknown. No launcher config is rewritten.
-GM_StablePackageState(install,tier) {
-    if !GM_Value(install,"identityVerified",false) || !RegExMatch(tier,"^(hd|sd|uhd)$")
-        return "unknown"
-    root := GM_Value(install,"gameRoot","")
-    if root = ""
-        return "unknown"
-    content := RTrim(root,"\") "\Client\Content"
-    for directory in [root,root "\Client",content,content "\Paks"] {
-        attributes := DllCall("GetFileAttributesW","Str",directory,"UInt")
-        if attributes = 0xFFFFFFFF || !(attributes & 0x10) || (attributes & 0x400)
-            return "unknown"
-    }
-    directory := content "\" StrUpper(tier)
-    attributes := DllCall("GetFileAttributesW","Str",directory,"UInt")
-    errorCode := A_LastError
-    if attributes = 0xFFFFFFFF
-        return errorCode = 2 || errorCode = 3 ? "missing" : "unknown"
-    if !(attributes & 0x10) || (attributes & 0x400)
-        return "unknown"
-    try {
-        Loop Files directory "\pakchunk*-" StrUpper(tier) "-WindowsNoEditor.pak", "F" {
-            if InStr(A_LoopFileAttrib,"L") || A_LoopFileSize <= 0
-                continue
-            signature := RegExReplace(A_LoopFileFullPath,"i)\.pak$",".sig",&replacements)
-            if replacements != 1
-                continue
-            if FileExist(signature) && !RegExMatch(FileGetAttrib(signature),"[DL]") && FileGetSize(signature) > 0
-                return "present"
-        }
-    }
-    return "unknown"
+; 使用啟動器程序身分、版本和按鈕中心交叉確認，容許少量 OCR 座標抖動。
+GM_StableButtonSample(observed) {
+    return {confirmed:true,identityKey:observed.identityKey,
+        evidence:observed.kind "|" observed.launcherVersion "|" Round(observed.button.x/5) "|" Round(observed.button.y/5)}
 }
 
 GM_StableIntent(hooks) {

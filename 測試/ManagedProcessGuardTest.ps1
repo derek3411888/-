@@ -67,12 +67,11 @@ TestWmi(*) {
 }
 ResolveManagedTargetExePath(*) => "C:\verified\LRMCAI.exe"
 ReadManagedProcessRecord(pid) => {pid:pid,path:pid=900001?"C:\verified\LRMCAI.exe":"D:\unrelated\LRMCAI.exe",started:"20261001090000.000000+480"}
-CloseOkwwProcessPid(pid,*) {
+CloseManagedProcessRecord(record,*) {
     global recordedPids
-    recordedPids.Push(pid)
+    recordedPids.Push(record.pid)
     return true
 }
-CloseManagedProcessRecord(record,*) => CloseOkwwProcessPid(record.pid)
 WriteLog(*) => 0
 $cleanup
 "@
@@ -81,47 +80,8 @@ $cleanup
     if($result.Stdout){Write-Output $result.Stdout}
     if($result.Stderr){Write-Output $result.Stderr}
     Assert-GMEqual $result.ExitCode 0 'Main cleanup same-name isolation'
-    $extracted=''
-    foreach($name in @('IsOkwwPythonProcess','CloseOkwwPythonProcesses')) {
-        $function=[regex]::Match($mainSource,'(?ms)^'+$name+'\([^\n]*\) \{.*?^\}').Value
-        Assert-GMTrue ([bool]$function) "Missing cleanup function $name"
-        $extracted+=$function.Replace('ComObjGet(', 'TestWmi(')+"`n"
-    }
-    $fixture=Join-Path $context.RunRoot 'python-cleanup-reuse.ahk'
-    $body=@"
-#Requires AutoHotkey v2.0
-#NoTrayIcon
-#Include $root\測試\GameMaintenanceFixtures.ahk
-#Include $guard
-global reads := 0, accepted := []
-GMTest_Run(TestPythonIdentity)
-TestPythonIdentity() {
-    global accepted
-    CloseOkwwPythonProcesses()
-    GMTest_Assert(accepted.Length = 1 && accepted[1].path = "C:\OKWW\pythonw.exe"
-        && accepted[1].started = "original","Python classification must retain its original immutable identity through close")
-}
-TestWmi(*) => {ExecQuery:(*) => [{ProcessId:900010,Name:"pythonw.exe",CommandLine:"ok-ww",CreationDate:"original"}]}
-ResolveManagedTargetExePath(*) => "C:\OKWW\ok-ww.exe"
-ReadManagedProcessRecord(*) {
-    global reads
-    reads++
-    return reads = 1 ? {pid:900010,path:"C:\OKWW\pythonw.exe",started:"original"}
-        : {pid:900010,path:"D:\unrelated\pythonw.exe",started:"replacement"}
-}
-CloseManagedProcessRecord(record,*) {
-    global accepted
-    accepted.Push(record)
-    return false
-}
-WriteLog(*) => 0
-$extracted
-"@
-    [IO.File]::WriteAllText($fixture,$body,[Text.UTF8Encoding]::new($true))
-    $result=Invoke-GMTestProcess -ScriptPath $fixture -Context $context
-    if($result.Stdout){Write-Output $result.Stdout}
-    if($result.Stderr){Write-Output $result.Stderr}
-    Assert-GMEqual $result.ExitCode 0 'Python cleanup must not adopt a reused PID'
+    # 退役工具不再受管；下方仍以保留控制代碼測試 PID 重用與意圖改變。
+    Assert-GMTrue ($mainSource -notmatch 'CloseOkww|IsOkwwPythonProcess|自動開啟OKWW|ok-ww\.exe') 'Independent tools must never enter managed cleanup'
     $guardSource=[IO.File]::ReadAllText($guard)
     $close=[regex]::Match($guardSource,'(?ms)^MPG_CloseRecord\([^\n]*\) \{.*?^\}').Value
     Assert-GMTrue ([bool]$close) 'Missing handle-bound close implementation'

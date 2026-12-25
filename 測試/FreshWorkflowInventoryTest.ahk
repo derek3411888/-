@@ -11,8 +11,8 @@ Check(value,message) {
 }
 class ImageProbeFixture {
     __New() {
-        this.record := {ProcessId:"10",Name:"pythonw.exe",CreationDate:"20261027040000.123456+480",ExecutablePath:"",CommandLine:""}
-        this.path := "C:\other\pythonw.exe", this.handle := 100, this.waitResult := 258
+        this.record := {ProcessId:"10",Name:"LRMCAI.exe",CreationDate:"20261027040000.123456+480",ExecutablePath:"",CommandLine:""}
+        this.path := "C:\other\LRMCAI.exe", this.handle := 100, this.waitResult := 258
         this.started := 134375184001234560, this.createdCalls := 0, this.opened := 0, this.closed := 0
         this.changed := false, this.queryFails := false
     }
@@ -66,18 +66,16 @@ try {
     Check(observed.ExecutablePath = MPG_CanonicalPath(A_AhkPath),
         "missing WMI image must resolve from a read-only handle of the same live process")
     Check(observed.CommandLine = "","fallback must not invent command/termination authority")
-    paths := {targets:Map("lrmcai.exe","C:\lrmc\LRMCAI.exe"),okwwRoot:"C:\ok-ww",recorder:"C:\app\ffmpeg.exe"}
+    paths := {targets:Map("lrmcai.exe","C:\lrmc\LRMCAI.exe"),recorder:"C:\app\ffmpeg.exe"}
     probe := ImageProbeFixture(), candidate := probe.record.Clone()
     result := LFW_ResolveImage(candidate,probe.Ops())
     candidate.ExecutablePath := result.image
     Check(LFW_Classify(candidate,paths) = "unrelated" && probe.closed = 1,
-        "MYDESKPC unrelated Python missing WMI path must not block the installation")
-    probe := ImageProbeFixture(), probe.path := "C:\ok-ww\python\pythonw.exe"
+        "MYDESKPC unrelated LRMC missing WMI path must not block the installation")
+    probe := ImageProbeFixture(), probe.path := "C:\lrmc\LRMCAI.exe"
     candidate := probe.record.Clone(), result := LFW_ResolveImage(candidate,probe.Ops())
     candidate.ExecutablePath := result.image
-    Check(LFW_Classify(candidate,paths) = "unknown","own Python without command remains protected")
-    candidate.CommandLine := '"C:\ok-ww\python\pythonw.exe" "C:\ok-ww\main.py"'
-    Check(LFW_Classify(candidate,paths) = "owned","verified own Python still reaches exact close guard")
+    Check(LFW_Classify(candidate,paths) = "owned","verified LRMC image does not require a command line")
     probe := ImageProbeFixture(), candidate := probe.record.Clone(), probe.started := 99999999
     Check(LFW_ResolveImage(candidate,probe.Ops()).image = "","native creation must match the original WMI creation, not only a later WMI response")
     for condition in ["denied","exited","image-missing","creation-missing","changed","query-failure","pid-reused","wrong-name","no-creation"] {
@@ -102,8 +100,8 @@ try {
     for stamp in ["20261027040000.123457+480","20261027040000.123455+480","20261027040000.123456+000",
         "20261027040000.******+480","20261027040000.123456+***","20261327040000.123456+480","created",""]
         Check(!LFW_CreationMatches(stamp,134375184001234560),"wrong or incomplete time cannot match a process: " stamp)
-    unknown := {ProcessId:"10",Name:"pythonw.exe",ExecutablePath:"",CreationDate:"created",CommandLine:"secret-not-for-log"}
-    unrelated := unknown.Clone(), unrelated.ExecutablePath := "C:\other\pythonw.exe"
+    unknown := {ProcessId:"10",Name:"LRMCAI.exe",ExecutablePath:"",CreationDate:"created",CommandLine:"secret-not-for-log"}
+    unrelated := unknown.Clone(), unrelated.ExecutablePath := "C:\other\LRMCAI.exe"
     recorder := {ProcessId:"20",Name:"ffmpeg.exe",ExecutablePath:"C:\app\ffmpeg.exe",CreationDate:"created",
         CommandLine:'"C:\app\ffmpeg.exe" "C:\video\wuthering_auto_recording_20261027_040000.mkv"'}
     own := {ProcessId:"30",Name:"LRMCAI.exe",ExecutablePath:"C:\lrmc\LRMCAI.exe",CreationDate:"created",CommandLine:'"C:\lrmc\LRMCAI.exe"'}
@@ -152,7 +150,7 @@ try {
     io := InventoryFixture([[],[]],paths), io.inventoryDelay := 6000
     Check(!LauncherFreshWorkflow_Drain("fixture",io),"a clear inventory arriving after the deadline cannot authorize installation")
     joined := LauncherCleanup_Join(logs,"`n")
-    Check(InStr(joined,"PID=10") && InStr(joined,"name=pythonw.exe"),"blocked inventory records contain actionable PID/name")
+    Check(InStr(joined,"PID=10") && InStr(joined,"name=LRMCAI.exe"),"blocked inventory records contain actionable PID/name")
     Check(!InStr(joined,"secret-not-for-log"),"diagnostic must not expose process command lines")
     FileAppend("PASS fresh workflow: actual query handle, missing WMI image, ownership, PID reuse, denial, bounded drain and recorder protection`n","*")
 } catch as err {

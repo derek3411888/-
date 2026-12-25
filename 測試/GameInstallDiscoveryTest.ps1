@@ -31,6 +31,15 @@ try {
     }
     $entry.kind='exe'; $entry.target='D:\遊戲\Wuthering Waves Game\Client\Binaries\Win64\Client-Win64-Shipping.exe'; $entry.realPath=$entry.target
     Assert-GMEqual (Resolve-GMInstallEvidence $entry $inventory).provider 'kuro' 'Selected Kuro entry wins over a separate Steam installation'
+    # 只接受鳴潮桌面捷徑的既定參數，且目標必須是已確認安裝的啟動器。
+    $entry.realPath=$kuro.launcherPath
+    $entry.arguments='--game Aki'
+    Assert-GMEqual (Resolve-GMInstallEvidence $entry $inventory).provider 'kuro' '支援鳴潮桌面捷徑'
+    foreach($argument in @('--game Other','--game Aki --extra','-applaunch 3513350')) {
+        $entry.arguments=$argument
+        Assert-GMEqual (Resolve-GMInstallEvidence $entry $inventory).provider 'unknown' '禁止夾帶其他啟動參數'
+    }
+    $entry.arguments=''
     $entry.realPath='D:\遊戲\2.6.5.0\launcher_main.exe'
     Assert-GMEqual (Resolve-GMInstallEvidence $entry $inventory).provider 'kuro' 'Selected versioned Kuro UI resolves to verified bootstrap launcher'
     $entry.realPath='d:\steamlibrary\steamapps\common\Wuthering Waves\Client\Binaries\Win64\Client-Win64-Shipping.exe'

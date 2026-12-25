@@ -62,7 +62,7 @@ namespace Wuthering.Native
                 {
                     matches = Within(entry.Real, gameRoot) && entry.Arguments.Length == 0;
                     if (entry.Real.Length > 0 && IgnoreCase.Equals(entry.Real, launcher))
-                        matches = (provider == "kuro" && entry.Arguments.Length == 0) || (provider == "steam" && IsSteamArguments(entry.Arguments));
+                        matches = (provider == "kuro" && (entry.Arguments.Length == 0 || IsKuroArguments(entry.Arguments))) || (provider == "steam" && IsSteamArguments(entry.Arguments));
                     if (provider == "kuro" && entry.Real.Length > 0 && launcher.Length > 0 && entry.Arguments.Length == 0)
                     {
                         string prefix = Parent(launcher).TrimEnd('\\') + "\\";
@@ -75,7 +75,10 @@ namespace Wuthering.Native
             else if (matching.Count == 1)
             {
                 foreach (string key in new [] { "provider", "appId", "gameRoot", "launcherPath", "manifestPath", "contentLogPath" }) result[key] = Get(matching[0], key, "");
-                result["evidence"] = new string[] { "configured-entry-matches-canonical-game-root", "installation-files-verified" };
+                // 只把已辨識的啟動器類型傳給主程式，捷徑中的文字不作為待執行的命令。
+                result["evidence"] = Text(matching[0], "launcherProduct") == "KURO GAMES"
+                    ? new string[] { "configured-entry-matches-canonical-game-root", "installation-files-verified", "kuro-games-aki" }
+                    : new string[] { "configured-entry-matches-canonical-game-root", "installation-files-verified" };
             }
             return result;
         }
@@ -230,10 +233,12 @@ namespace Wuthering.Native
                 try
                 {
                     FileVersionInfo version = FileVersionInfo.GetVersionInfo(launcher);
-                    if (String.IsNullOrEmpty(version.CompanyName) || !Match(version.CompanyName, "Kuro") || !IgnoreCase.Equals(version.ProductName, "Wuthering Waves")) continue;
+                    // 新版 KURO GAMES 與舊版專用啟動器都要符合發行商、目錄與鳴潮執行檔驗證。
+                    if (String.IsNullOrEmpty(version.CompanyName) || !Match(version.CompanyName, "Kuro")
+                        || !(IgnoreCase.Equals(version.ProductName, "Wuthering Waves") || IgnoreCase.Equals(version.ProductName, "KURO GAMES"))) continue;
                     string realRoot = RealPath(root);
                     if (!Within(RealPath(gameExe), realRoot)) continue;
-                    installs.Add(Map("provider", "kuro", "appId", 0, "gameRoot", realRoot, "launcherPath", RealPath(launcher), "manifestPath", "", "contentLogPath", ""));
+                    installs.Add(Map("provider", "kuro", "appId", 0, "gameRoot", realRoot, "launcherPath", RealPath(launcher), "launcherProduct", version.ProductName.ToUpperInvariant(), "manifestPath", "", "contentLogPath", ""));
                     evidence.Add(FileIdentity(launcher, false)); evidence.Add(FileIdentity(gameExe, false));
                 }
                 catch { evidence.Add("unreadable-kuro-launcher-identity"); }
@@ -285,7 +290,7 @@ namespace Wuthering.Native
                     }
                     if (extension != ".exe" || Match(Path.GetFileName(path), @"^(?:cmd|powershell|pwsh|wscript|cscript|rundll32|mshta)\.exe$")) throw new FormatException("Executable wrapper not allowed");
                     result.Kind = "exe"; result.Target = path; result.Real = RealPath(path);
-                    if (result.Arguments.Length > 0 && !IsSteamArguments(result.Arguments)) throw new FormatException("Unsupported launch arguments");
+                    if (result.Arguments.Length > 0 && !IsSteamArguments(result.Arguments) && !IsKuroArguments(result.Arguments)) throw new FormatException("Unsupported launch arguments");
                     break;
                 }
                 if (result.Target.Length == 0) throw new FormatException("No launch target");
@@ -404,6 +409,7 @@ namespace Wuthering.Native
             try { path = Path.GetFullPath(path).TrimEnd('\\', '/'); root = Path.GetFullPath(root).TrimEnd('\\', '/'); return IgnoreCase.Equals(path, root) || path.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase); } catch { return false; }
         }
         private static bool IsSteamUri(string value) { return Match(value, @"^steam://(?:run|rungameid)/3513350/?$"); }
+        private static bool IsKuroArguments(string value) { return Match(value, @"^\s*--game\s+Aki\s*$"); }
         private static bool IsSteamArguments(string value) { return Match(value, @"^\s*-applaunch\s+3513350\s*$"); }
         private static bool Match(string value, string pattern) { return Regex.IsMatch(value ?? "", pattern, RegexOptions.IgnoreCase, TimeSpan.FromSeconds(1)); }
         private static object Get(Dictionary<string, object> map, string key, object fallback)

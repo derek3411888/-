@@ -52,8 +52,13 @@ try {
     AssertLauncherCleanup(!decision.stop && decision.role = "non-ahk",
         "錄影 worker 的 PowerShell child 不得被終止")
 
-    for scriptName in ["全自動.ahk", "進程管理器.ahk", "開啟LRMC.ahk",
-        "自動開啟OKWW.ahk", "聲骸合成.ahk"] {
+    AssertLauncherCleanup(!LauncherCleanup_ProcessDecision("AutoHotkey64.exe",
+        AhkWorkerCommand(appDir "\自動開啟OKWW.ahk"), appDir).stop, "舊管理腳本不屬於清理範圍")
+
+    AssertLauncherCleanup(!LauncherCleanup_ProcessDecision("AutoHotkey64.exe",
+        AhkWorkerCommand(appDir "\聲骸合成.ahk"), appDir).stop, "手動合成不屬於啟動器清理範圍")
+
+    for scriptName in ["全自動.ahk", "進程管理器.ahk", "開啟LRMC.ahk"] {
         decision := LauncherCleanup_ProcessDecision("AutoHotkey64.exe",
             AhkWorkerCommand(appDir "\" scriptName), appDir)
         AssertLauncherCleanup(decision.stop,

@@ -72,7 +72,6 @@ ForceStopManagedScreenRecording(args*) => calls.Push("recording-stop")
 UnmuteWutheringAudio(args*) => 0
 CloseExactProcessForSelfHealing(args*) => calls.Push("close")
 RawSleep(args*) => 0
-CloseOkwwPythonProcesses(args*) => 0
 SetTimer(args*) => 0
 CrashWatcherTick(args*) => 0
 CloseManagedAhkForSelfHealing(args*) => 0

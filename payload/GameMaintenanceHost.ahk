@@ -63,8 +63,8 @@ GM_Init(cfgPath,launchEntry,flowContext) {
     c.noProgressMs := 0, c.actionElapsedMs := 0, c.lastProgressToken := "", c.lastObserveTick := 0
     c.observation := 0, c.maintenanceEvidence := 0, c.lastGameCaptureTick := 0, c.forceRevision := 0
     c.clockUnstableAt := 0, c.lastSettingsRefresh := "", c.install := {provider:"unknown",updateAdapterReady:false}
-    c.lastInput := 0, c.lastRequestKey := "", c.resumeExistingF11 := c.state.f11InputAttempted, c.ocrEngine := 0
-    c.gameIdentity := 0, c.loginScheduleKey := "", c.f11GateBlocked := false
+    c.lastInput := 0, c.lastRequestKey := "", c.ocrEngine := 0
+    c.gameIdentity := 0, c.loginScheduleKey := ""
     c.requireLauncher := c.state.eventId = "" && GM_HasActiveContinuation(c.state,flowContext.nowUtcMs)
     if c.requireLauncher
         c.managed := true
@@ -142,11 +142,10 @@ GM_StartLauncherFlow() {
         hooks := {Exists:FileExist,Intent:(*) => GMHost_StableIntent(c),
             Ready:GMHost_GetManagedGameHwnd,Now:MonotonicTickMs,Wait:(ms) => DllCall("Sleep","UInt",ms),
             BeforeLaunch:(*) => GMHost_RecheckStableDay(c),
-            PackageState:(tier) => GM_StablePackageState(c.install,tier),
-            ReportPackage:(detail) => WriteLog("遊戲資源包選擇 | " detail),
+            ReadKuro:GMHost_ReadKuroObservation, Play:(observed) => GMHost_PlayStableEntry(c,observed),
             StartupAlive:(*) => GMHost_StableStartupAlive(c),
             ReportWaiting:(*) => WriteStep("遊戲啟動等待","同一啟動程序仍存活；追加最多 120 秒等待遊戲／小更新畫面，不重開遊戲"),
-            Launch:(path,args) => GMHost_RunStableEntry(c,path,args)}
+            Launch:(path,command) => GMHost_RunStableEntry(c,path,command)}
         result := GM_StableLaunch(c.install,hooks,WUTHERING_STARTUP_WAIT_SEC*1000)
         if !result.ok && result.errorCode != "STOPPED" && result.errorCode != "SKIPPED_UPDATE_DAY"
             GM_StopForManualUpdate(result.detail)
@@ -174,23 +173,38 @@ GMHost_RecheckStableDay(c) {
 }
 
 GMHost_StableIntent(c) {
-    global REMOTE_STOP_IN_PROGRESS, __CLEAN_FINAL_EXIT_REQUESTED
+    global REMOTE_STOP_IN_PROGRESS, __CLEAN_FINAL_EXIT_REQUESTED, EXITING_FROM_TRAY, __RESTART_IN_PROGRESS
+    global REMOTE_SERVER_SWITCH_PENDING, REMOTE_UPDATE_RESTART_NONCE
     if c.state.cancelled || c.state.desiredState = "STOP" || REMOTE_STOP_IN_PROGRESS || __CLEAN_FINAL_EXIT_REQUESTED
+        || EXITING_FROM_TRAY || __RESTART_IN_PROGRESS || REMOTE_SERVER_SWITCH_PENDING || REMOTE_UPDATE_RESTART_NONCE
         return "STOP"
     return RC_IsPaused() || c.state.desiredState = "PAUSE" ? "PAUSE" : "RUN"
 }
 
-GMHost_RunStableEntry(c,path,args := "-krqlv=hd") {
+GMHost_RunStableEntry(c,path,command) {
     previousCritical := Critical("On")
     try {
         if GMHost_StableIntent(c) != "RUN"
             return false
-        if !RegExMatch(args,"^-krqlv=(hd|sd|uhd)$")
-            throw Error("不支援的資源包啟動參數")
-        pid := GMHost_RunLauncher(path,'"' path '" ' args)
+        ; 解析捷徑與派送之間若安裝已改變，就停止。只接受按已驗證身分重建的固定命令。
+        if Floor((RC_UnixMs()+28800000)/86400000) != c.stableGateDay
+            || !GMHost_LauncherStartReady(c.install) || path != c.install.launcherPath
+            || command !== GMU_BuildLaunchCommand(c.install)
+            return false
+        pid := GMHost_RunLauncher(path,command)
         c.stableEntryPid := pid, c.stableEntryStarted := pid ? GMHost_ProcessStartMs(pid) : 0
         return true
     } finally Critical(previousCritical)
+}
+
+GMHost_PlayStableEntry(c,observed) {
+    ; 移動滑鼠後、按下前再核對意圖。跨日、已有遊戲視窗或遠端意圖改變時停止派送。
+    allowed := (*) => GMHost_StableIntent(c) = "RUN" && c.install.provider = "kuro"
+        && Floor((RC_UnixMs()+28800000)/86400000) = c.stableGateDay && !GMHost_GetManagedGameHwnd()
+    hooks := {CanAct:allowed,InspectWindow:GMHost_InspectLauncherWindow,
+        PrepareWindow:(hwnd,pid) => PrepareVerifiedWindowForInput(hwnd,pid,"官方啟動器進入遊戲"),
+        ClickPoint:(hwnd,x,y,pid) => ClickVerifiedWindowClientPoint(hwnd,x,y,pid,"官方啟動器進入遊戲",allowed)}
+    return observed.kind = "play" && GMU_ClickLauncherVerified(c.install,observed.target,observed,hooks)
 }
 
 GMHost_StableStartupAlive(c) {
@@ -395,7 +409,7 @@ GMHost_ReadInput(c) {
                 checkedAt:n["checkedAtUtcMs"] = "" ? 0 : Number(n["checkedAtUtcMs"]),freshForRelease:n["freshForRelease"] = "1",sourceUrl:n["sourceUrl"],gameVersion:n["gameVersion"]}
         c.install := {provider:i["provider"],appId:i["appId"] = "" ? 0 : Integer(i["appId"]),gameRoot:i["gameRoot"],launcherPath:i["launcherPath"],
             fingerprint:i["fingerprint"],identityVerified:InStr(i["evidence"],"installation-files-verified") > 0,
-            launchAdapterReady:false,updateAdapterReady:false}
+            kuroGames:InStr(i["evidence"],"kuro-games-aki") > 0,launchAdapterReady:false,updateAdapterReady:false}
         c.install.launchAdapterReady := GMHost_LauncherStartReady(c.install)
         ; 目前的自動化能力包含：精確啟動已驗證的 Steam／官方啟動器，
         ; 以及對官方啟動器受限右下角 ROI 的 OCR／實體滑鼠操作。
@@ -739,26 +753,36 @@ GM_StopInstallProbe(guiState) {
     guiState.maintenanceProbe := 0, guiState.maintenanceProbeOwned := false
 }
 
-GM_MarkF11Attempt(okwwHwnd) {
+; 只在送出連接點擊的最後一道守門呼叫。平日由登入流程限制同一畫面只點一次，
+; 維護接續則沿用舊日誌欄位，讓已記錄過輸入的舊工作階段也不會重送。
+GM_MarkConnectAttempt(hwnd) {
     global GM_CONTROLLER
+    global REMOTE_SERVER_SWITCH_PENDING, REMOTE_UPDATE_RESTART_NONCE, __RESTART_IN_PROGRESS, EXITING_FROM_TRAY
     if !IsObject(GM_CONTROLLER)
-        return true
-    c := GM_CONTROLLER, c.f11GateBlocked := false
+        return false
+    c := GM_CONTROLLER
     previousCritical := Critical("On")
     try {
-        if c.managed {
-            decision := GM_Evaluate(c.state,GMHost_ReadInput(c))
-            if !GM_LoginActionAllowed(decision) || c.loginScheduleKey != GMHost_ScheduleKey(c) || !GMHost_GetManagedGameHwnd() {
-                c.f11GateBlocked := true
+        ; 網頁命令可能已受理，但切服／更新計時器尚未執行，這時舊區服的 OCR 已失效。
+        if REMOTE_SERVER_SWITCH_PENDING || REMOTE_UPDATE_RESTART_NONCE || __RESTART_IN_PROGRESS || EXITING_FROM_TRAY
+            return false
+        if !hwnd || GMHost_StableIntent(c) != "RUN" || !GetInteractiveDesktopState().ok
+            || c.state.phase = "SKIPPED_UPDATE_DAY" || GMHost_GetManagedGameHwnd() != hwnd
+            return false
+        if !c.managed {
+            ; 跨日查公告可能耗時，不能在最後輸入區段做；回到前置流程重新確認。
+            if Floor((RC_UnixMs()+28800000)/86400000) != GM_Value(c,"stableGateDay",-1)
                 return false
-            }
-            if c.state.f11InputAttempted
-                return false
-            c.state := decision.state
+            return true
         }
-        identity := GMHost_OkwwIdentity(okwwHwnd)
+        decision := GM_Evaluate(c.state,GMHost_ReadInput(c))
+        if !GM_LoginActionAllowed(decision) || c.loginScheduleKey != GMHost_ScheduleKey(c)
+            || c.state.f11InputAttempted
+            return false
+        identity := GMHost_GameIdentityKey(hwnd)
         if identity = ""
             return false
+        c.state := decision.state
         c.state.f11OkwwIdentity := identity
         c.state.f11InputAttempted := true
         try GM_ControllerSave(c,true)
@@ -768,19 +792,19 @@ GM_MarkF11Attempt(okwwHwnd) {
     } finally Critical(previousCritical)
 }
 
-GM_BeforeF11() {
+GM_BeforeConnect() {
     global GM_CONTROLLER
-    if !IsObject(GM_CONTROLLER)
-        return true
     c := GM_CONTROLLER
-    if !GM_WaitForLoginGate(true)
+    if !IsObject(c) || GMHost_StableIntent(c) != "RUN" || c.state.phase = "SKIPPED_UPDATE_DAY"
         return false
-    if GM_GameMaintenanceProbe(GetWutheringGameHwnd(),true) {
-        recovered := GM_WaitForMaintenanceRecovery()
-        if recovered.phase = "stopped"
-            return false
-    }
-    return !c.managed || !c.state.f11InputAttempted
+    ; 公告門檻或維護畫面有變動時，放棄舊畫面，不能憑先前截圖繼續點。
+    if !c.managed && !GMHost_RecheckStableDay(c).ok
+        return false
+    if c.managed && c.state.f11InputAttempted
+        return false
+    if !GM_WaitForLoginGate(true) || GM_GameMaintenanceProbe(GetWutheringGameHwnd(),true)
+        return false
+    return GMHost_StableIntent(c) = "RUN" && (!c.managed || !c.state.f11InputAttempted)
 }
 
 GMHost_ScheduleKey(c) {
@@ -798,11 +822,6 @@ GM_ConfirmLoginSchedule(token) {
         GM_CONTROLLER.loginScheduleKey := GMHost_ScheduleKey(GM_CONTROLLER)
 }
 
-GM_WasF11GateBlocked() {
-    global GM_CONTROLLER
-    return IsObject(GM_CONTROLLER) && GM_Value(GM_CONTROLLER,"f11GateBlocked",false)
-}
-
 GM_WaitForLoginGate(checkSchedule := false, updateUi := false) {
     global GM_CONTROLLER
     if !IsObject(GM_CONTROLLER) || !GM_CONTROLLER.managed
@@ -815,7 +834,7 @@ GM_WaitForLoginGate(checkSchedule := false, updateUi := false) {
         if GM_LoginActionAllowed(decision,updateUi) && GMHost_GetManagedGameHwnd() {
             if !checkSchedule || c.loginScheduleKey = GMHost_ScheduleKey(c)
                 return true
-            ; A switch received while starting OKWW must be verified again before F11.
+            ; 連接前若收到新的切服命令，必須重新確認目標，不能沿用早先的 OCR 結果。
             hwnd := GMHost_GetManagedGameHwnd()
             revision := c.intentRevision, scheduleKey := GMHost_ScheduleKey(c)
             if hwnd && IsLoginScreenByOcr(hwnd) && TrySelectScheduledServer(hwnd) {
@@ -828,48 +847,8 @@ GM_WaitForLoginGate(checkSchedule := false, updateUi := false) {
                 if c.intentRevision = revision && GMHost_ScheduleKey(c) = scheduleKey
                     c.loginScheduleKey := scheduleKey
             } else
-                GMHost_Publish(GM_Decision(GM_CopyState(c.state),"NEEDS_ATTENTION","none","LOGIN_SCHEDULE_UNCONFIRMED","排程已變更；尚未驗證目標伺服器，不送 F11"))
+                GMHost_Publish(GM_Decision(GM_CopyState(c.state),"NEEDS_ATTENTION","none","LOGIN_SCHEDULE_UNCONFIRMED","排程已變更；尚未驗證目標伺服器，不點擊連接"))
         }
-        DllCall("Sleep","UInt",1000)
-    }
-}
-
-GMHost_OkwwIdentity(hwnd) {
-    reason := ""
-    if !IsOkwwFinalWindowIdentity(hwnd,&reason)
-        return ""
-    try {
-        pid := WinGetPID("ahk_id " hwnd), started := GMHost_ProcessStartMs(pid)
-        path := GMHost_CanonicalPath(WinGetProcessPath("ahk_id " hwnd))
-        return started > 0 && path != "" ? pid "|" started "|" hwnd "|" StrLower(path) : ""
-    }
-    return ""
-}
-
-GM_PrepareOkwwEntry() {
-    global GM_CONTROLLER
-    if !IsObject(GM_CONTROLLER) || !GM_CONTROLLER.managed
-        return "start"
-    c := GM_CONTROLLER
-    loop {
-        if !GM_WaitForLoginGate(true)
-            return "stop"
-        if !c.state.f11InputAttempted
-            return "start"
-        revision := c.intentRevision
-        GMHost_ObserveWaitingGame()
-        title := "", count := 0
-        hwnd := FindBestOkwwFinalWindow(&title,0,0,false,&count)
-        identity := count = 1 ? GMHost_OkwwIdentity(hwnd) : ""
-        if c.intentRevision = revision && GM_CanResumeF11(c.state,c.observation,identity,RC_UnixMs()) {
-            decision := GM_ControllerTick(c)
-            if c.intentRevision = revision && GM_LoginActionAllowed(decision) && decision.phase = "READY" {
-                c.resumeExistingF11 := true
-                WriteLog("版本更新接續：已驗證原 OKWW 程序與目標遊戲主畫面；不重啟管理器、不重送 F11")
-                return "resumed"
-            }
-        }
-        GMHost_Publish(GM_Decision(GM_CopyState(c.state),"NEEDS_ATTENTION","none","LOGIN_RESUME_UNCONFIRMED","已保存 F11 嘗試；等待原 OKWW 與目標遊戲主畫面，不重送快捷鍵"))
         DllCall("Sleep","UInt",1000)
     }
 }
@@ -1069,8 +1048,7 @@ GMHost_ObserveKuroLauncher() {
         return
     }
     tick := MonotonicTickMs()
-    candidate := {confirmed:true,identityKey:observed.identityKey,
-        evidence:observed.kind "|" observed.launcherVersion "|" Round(observed.button.x/5) "|" Round(observed.button.y/5)}
+    candidate := GM_StableButtonSample(observed)
     c.lastKuroButton := GMU_ConfirmMaintenance(GM_Value(c,"lastKuroButton",0),candidate,tick,String(tick))
     if !c.lastKuroButton.confirmed
         return

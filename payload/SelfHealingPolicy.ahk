@@ -39,12 +39,8 @@ SelfHealHasGameplayProgress(line, runStartedAt, nowTimestamp := "") {
 
 SelfHealFailureCategory(reasonCode) {
     code := SelfHealNormalizeToken(reasonCode, "UNSPECIFIED")
-    if (InStr(code, "OKWW_") = 1)
-        return "okww"
     if (InStr(code, "SERVER_SWITCH_") = 1)
         return "server_switch"
-    if (InStr(code, "SYNTHESIS_") = 1)
-        return "synthesis"
     if (InStr(code, "LRMCAI_") = 1)
         return "lrmc"
     if (InStr(code, "GAME_") = 1 || InStr(code, "UE4_") = 1)
@@ -70,16 +66,12 @@ SelfHealCooldownSeconds(consecutiveCount) {
 SelfHealActionLabel(category, circuitOpen := false) {
     prefix := circuitOpen ? "熔斷後" : "重啟前"
     switch category {
-        case "okww":
-            return prefix "精確清除 OKWW 管理器、啟動器與已識別的 OKWW Python"
         case "server_switch":
             return prefix "重建鳴潮登入視窗；維持禁止進錯服"
-        case "synthesis":
-            return prefix "清除聲骸合成子程序與過期重啟旗標"
         case "lrmc":
             return prefix "精確停止 LRMCAI，保留可接續狀態後重建"
         case "game":
-            return prefix "精確停止鳴潮主程序與依附的 OKWW，再乾淨重建"
+            return prefix "精確停止鳴潮主程序，再乾淨重建"
         default:
             return prefix "清理本專案管理的輔助程序後乾淨重建"
     }

@@ -21,10 +21,8 @@ $fixture=@'
 global CFG_FILE := "", REWARD_MONITOR_STATE_SECTION := "reward_monitor_runtime"
 global __REWARD_MONITOR_COMPLETION_PENDING := true, drained := true, fixtureRoot := "", caseNo := 0
 WriteLog(*) => 0
-CS_RewardAlreadySucceeded(*) => false
-class CompletionSynthesisIo {
-    Drained() => drained
-}
+; 全新啟動只需要確認舊 LRMCAI 已退出，不能要求已開著的遊戲和錄影也退出。
+RRD_AssertDrained(&detail,lrmcOnly := false) => lrmcOnly && drained
 RuntimeFiles_RuntimeDir(category) {
     path := fixtureRoot "\" category
     if !DirExist(path)
@@ -52,16 +50,16 @@ Check(value,message) {
 try {
     for stage in ["failed","uncertain","running","success"] {
         Seed(stage)
-        Check(ClearCompletedRewardPendingOnFreshStart(false,false),"Explicit fresh launch must archive stale " stage " transaction after child drain")
+        Check(ClearCompletedRewardPendingOnFreshStart(false,false),"舊工具狀態不得阻擋全新啟動：" stage)
         Check(!__REWARD_MONITOR_COMPLETION_PENDING,"fresh in-memory pending cleared")
         Check(IniRead(CFG_FILE,REWARD_MONITOR_STATE_SECTION,"pending_reason","") = "","prior-day pending cannot enter new run")
         Check(IniRead(CFG_FILE,REWARD_MONITOR_STATE_SECTION,"seen_daily_reward_success","") = "","old reward evidence cannot terminate new run")
-        Check(!FileExist(RuntimeFiles_RuntimeDir("completion-synthesis") "\state.txt"),"old transaction no longer active")
+        Check(InStr(FileRead(fixtureRoot "\completion-synthesis\state.txt","UTF-8"),stage),"舊工具的紀錄必須原樣保留")
         Check(IniRead(CFG_FILE,"server_completed","HMT","") = "2026-10-25 03:00:00","completed server history preserved")
         Check(IniRead(CFG_FILE,"unrelated","setting","") = "keep-me","other config preserved")
         archives := 0
-        Loop Files, fixtureRoot "\fresh-start-history\completion-state.txt", "FR" {
-            Check(InStr(FileRead(A_LoopFileFullPath,"UTF-8"),stage),"original failure evidence archived")
+        Loop Files, fixtureRoot "\fresh-start-history\reward-state.ini", "FR" {
+            Check(InStr(FileRead(A_LoopFileFullPath,"UTF-8"),"pending_reason=old reward"),"必須歸檔原始領獎條件")
             archives += 1
         }
         Check(archives = 1,"exactly one archival receipt")

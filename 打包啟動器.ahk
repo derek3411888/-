@@ -9,8 +9,8 @@
 SetWorkingDir A_ScriptDir
 
 global RUN_ID := FormatTime(, "yyyyMMdd_HHmmss") "@" A_TickCount
-global PACK_LAUNCHER_BUILD_VERSION := "5.56"
-global PACK_PAYLOAD_BUILD_VERSION := "5.42"
+global PACK_LAUNCHER_BUILD_VERSION := "5.57"
+global PACK_PAYLOAD_BUILD_VERSION := "5.43"
 global STEP_SEQ := 0
 global TOOLTIP_SLOT := 5
 global SKIP_PENDING_LAUNCHER_APPLY := false
@@ -1486,7 +1486,7 @@ if needUnpack {
         }
 
         ; 驗證關鍵檔案是否存在
-        keyFiles := ["全自動.ahk", "開啟LRMC.ahk", "自動開啟OKWW.ahk", "聲骸合成.ahk", "LogManager.ahk", "RuntimeFilePaths.ahk", "RemoteControlFirestore.ahk"]
+        keyFiles := ["全自動.ahk", "開啟LRMC.ahk", "GameAccountLogin.ahk", "GameAccountLoginRuntime.ahk", "LogManager.ahk", "RuntimeFilePaths.ahk", "RemoteControlFirestore.ahk"]
         for fileName in keyFiles {
             filePath := APP_DIR "\" fileName
             if FileExist(filePath) {
@@ -1570,32 +1570,11 @@ EnvSet("PACK_DATA_DIR", DATA_DIR)
 ; 執行一次性相容修復，避免兩個替換器同時競爭同一個 EXE。
 EnvSet("PACK_LAUNCHER_HANDLES_SELF_UPDATE", "1")
 
-; 解析主腳本路徑
-if (MAIN_FILE = "") {
-    found := ""
-    Loop Files, APP_DIR "\*.ahk", "F" {
-        if RegExMatch(A_LoopFileName, "i)(OKWW|LRMC)") {
-            found := A_LoopFileFullPath
-            break
-        }
-    }
-    if (found = "") {
-        Loop Files, APP_DIR "\*.ahk", "F" {
-            found := A_LoopFileFullPath
-            break
-        }
-    }
-    if (found = "") {
-        MsgBox("app 目錄未找到任何 .ahk。請檢查 payload.zip 內容。")
-        ExitApp
-    }
-    MAIN_PATH := found
-} else {
-    MAIN_PATH := APP_DIR "\" MAIN_FILE
-    if !FileExist(MAIN_PATH) {
-        MsgBox("指定的 MAIN_FILE 不存在：`n" MAIN_PATH)
-        ExitApp
-    }
+; 主入口缺失時不可改跑目錄中的舊管理器或其他子腳本，否則會略過主流程的安全檢查。
+MAIN_PATH := APP_DIR "\" MAIN_FILE
+if (MAIN_FILE = "" || !FileExist(MAIN_PATH)) {
+    MsgBox("指定的 MAIN_FILE 不存在，請檢查 payload.zip：" MAIN_PATH)
+    ExitApp
 }
 
 ; 執行主腳本（工作目錄設為 APP_DIR）

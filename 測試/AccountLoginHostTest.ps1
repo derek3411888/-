@@ -10,6 +10,9 @@ try {
 #Requires AutoHotkey v2.0
 #Include $root\測試\GameMaintenanceFixtures.ahk
 global WUTHERING_NO_WINDOW_TOLERANCE := 3, tick := 100000, captures := 0, accountCalls := 0, scenario := "owned"
+; 預設尚未在主畫面，另以就緒情境驗證不需等到未知狀態逾時。
+global GM_GAME_MAINTENANCE_HIT := false
+WaitEscMenuOCR(args*) => scenario = "ready"
 GMTest_Run(TestAccountLoginRoute)
 TestAccountLoginRoute() {
     global accountCalls,captures,scenario
@@ -20,6 +23,8 @@ TestAccountLoginRoute() {
         GMTest_Assert(result = "login" && detected, "click attempt still requires a subsequent real login-screen observation")
         GMTest_Assert(captures >= (mode = "owned" ? 1 : 2), "subsequent normal login observations still run")
     }
+    scenario := "ready", captures := 0
+    GMTest_Assert(DetectWutheringAndExit(&detected) = "ready" && !detected,"既有主畫面直接通過")
 }
 MonotonicTickMs() {
     global tick

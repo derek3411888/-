@@ -43,6 +43,34 @@ GL_Classify(blocks,width,height) {
     return brand && buttons.Length = 1 ? buttons[1] : 0
 }
 
+; 不使用登入頁的寬鬆關鍵字。即使第二筆相同文字缺少座標，也不能假定第一筆唯一。
+GL_ConnectCandidate(blocks,width,height) {
+    if !(blocks is Array) || width < 500 || height < 280 || GL_IsAccountDialog(blocks)
+        return 0
+    candidate := 0
+    for block in blocks {
+        if !block.HasOwnProp("text")
+            continue
+        label := RegExReplace(block.text,"\s","")
+        if RegExMatch(label,"密碼|密码|验证码|驗證碼|人機驗證|人机验证|維護|维护|(?i:captcha|password|maintenance)")
+            return 0
+        if label != "点击连接" && label != "點擊連接"
+            continue
+        if candidate || !block.HasOwnProp("boxPoint")
+            return 0
+        try {
+            p := block.boxPoint
+            if p[1].x < 0 || p[1].y < 0 || p[3].x > width || p[3].y > height
+                || p[1].x >= p[3].x || p[1].y >= p[3].y
+                return 0
+            candidate := {x:Round((p[1].x+p[3].x)/2),y:Round((p[1].y+p[3].y)/2),label:label}
+        } catch {
+            return 0
+        }
+    }
+    return candidate
+}
+
 GL_Attempt(io,obs) {
     if io.Intent() != "RUN" || io.Alive() != true
         return "unverified"

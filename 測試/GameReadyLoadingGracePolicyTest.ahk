@@ -5,13 +5,16 @@ sourcePath := A_ScriptDir "\..\payload\全自動.ahk"
 source := FileRead(sourcePath, "UTF-8")
 
 AssertTrue(condition, message) {
-    if !condition
-        throw Error(message)
+    ; 隔離測試只回報錯誤與退出碼，避免背景驗證卡在錯誤對話框。
+    if !condition {
+        FileAppend(message "`n", "**")
+        ExitApp(1)
+    }
 }
 
-startAt := InStr(source, "`nWaitGameReadyAfterOkwwF11(")
-endAt := InStr(source, "`nClickWutheringClientCenter(", false, startAt + 1)
-AssertTrue(startAt > 0 && endAt > startAt, "找不到 OKWW F11 後遊戲就緒函式")
+startAt := InStr(source, "`nWaitGameReadyAfterConnect(")
+endAt := InStr(source, "`nClickWutheringClientPointForInput(", false, startAt + 1)
+AssertTrue(startAt > 0 && endAt > startAt, "找不到連接後遊戲就緒函式")
 block := SubStr(source, startAt, endAt - startAt)
 
 AssertTrue(InStr(block, "loadingGraceSec := 150"),
@@ -20,12 +23,23 @@ AssertTrue(InStr(block, "if !hwnd") && InStr(block, "game_window_missing_before_
     "載入寬限前未區分遊戲視窗已消失")
 AssertTrue(InStr(block, "IsLoginScreenByOcr(hwnd)"),
     "載入寬限缺少登入頁／載入中診斷")
-AssertTrue(InStr(block, "if WaitEscMenuOCR(hwnd, loadingGraceSec)"),
+AssertTrue(InStr(block, "WaitEscMenuOCR(hwnd, loadingGraceSec,generationNonce)"),
     "遊戲仍存活時沒有追加主畫面驗證")
 AssertTrue(InStr(block, "loading_grace_ready") && InStr(block, "loading_grace_timeout"),
     "載入寬限成功與逾時結果未細分")
-AssertTrue(!InStr(block, "第二階段逾時；中心左鍵="),
-    "仍保留第二階段一逾時就直接失敗的舊路徑")
+AssertTrue(!InStr(block, "ClickWuthering") && !InStr(block,"ForceActivateWindowForInput")
+    && InStr(block,"io.Foreground() != hwnd") && InStr(block,"io.Confirm(obs)"),
+    "不應搶前景或使用中心盲點")
+
+; 新登入、慢載入和原已在主畫面都須先通過驗證，再由同一入口交接給 LRMCAI。
+readyAt := InStr(source, "`nGM_MarkReady()")
+launchAt := InStr(source, "Run(lrmcCmd)")
+monitorAt := InStr(source, "`nMonitorRewardAndShutdown()")
+AssertTrue(readyAt > 0 && launchAt > readyAt && monitorAt > launchAt, "驗證、LRMCAI 和收尾監測順序錯誤")
+handoff := SubStr(source, readyAt, launchAt - readyAt)
+AssertTrue(InStr(handoff, "開啟LRMC.ahk") && !RegExMatch(handoff, "im)^\s*Run(?:Wait)?\("),
+    "主畫面就緒後只能交接給 LRMCAI")
+AssertTrue(!RegExMatch(source, "i)聲骸合成|synthesis|\bCS_"), "主流程仍啟動或依賴聲骸合成")
 
 FileAppend("Game-ready loading grace policy tests passed`n", "*")
 ExitApp 0

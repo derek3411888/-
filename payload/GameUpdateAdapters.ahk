@@ -16,7 +16,8 @@ GMU_BuildLaunchCommand(install) {
     if (install.provider = "steam" && install.appId = 3513350 && StrLower(name) = "steam.exe")
         return '"' launcher '" -applaunch 3513350'
     if (install.provider = "kuro" && StrLower(name) = "launcher.exe")
-        return '"' launcher '"'
+        ; 共用啟動器採用鳴潮桌面捷徑的固定參數。舊版專用啟動器仍不帶參數。
+        return '"' launcher '"' (GM_Value(install,"kuroGames",false) ? " --game Aki" : "")
     throw Error("Unsupported launcher identity")
 }
 

@@ -99,9 +99,7 @@ LauncherCleanup_ProcessDecision(processName, commandLine, appDir) {
     stoppableScripts := [
         "全自動.ahk",
         "進程管理器.ahk",
-        "開啟LRMC.ahk",
-        "自動開啟OKWW.ahk",
-        "聲骸合成.ahk"
+        "開啟LRMC.ahk"
     ]
     for scriptName in stoppableScripts {
         if (scriptPath = LauncherCleanup_NormalizePath(appRoot "\" scriptName))

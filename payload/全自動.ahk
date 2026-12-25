@@ -49,7 +49,6 @@ global IMAGEPUT_GDIPLUS_PROCESS_PIN := ImagePut.gdiplusStartup()
 #Include RuntimeFilePaths.ahk
 #Include ScriptRestartHandoff.ahk
 #Include RemoteUpdateRestart.ahk
-#Include CompletionSynthesisRuntime.ahk
 #Include FreshRunState.ahk
 #Include FreshLaunchIntent.ahk
 #Include RestartRecovery.ahk
@@ -67,7 +66,6 @@ SetStoreCapsLockMode(false)
 #Include RewardMonitorIncidentPolicy.ahk
 #Include RemoteControlFirestore.ahk
 #Include RemoteControlSelfHost.ahk
-#Include OkwwOcrTextMatchers.ahk
 #Include WutheringServerNames.ahk
 #Include SelfHealingPolicy.ahk
 #Include GameMaintenanceHost.ahk
@@ -159,13 +157,8 @@ global WUTHERING_STARTUP_WAIT_SEC := 45
 global WUTHERING_UPDATE_RECOVERY_WAIT_SEC := 300
 global WUTHERING_NO_WINDOW_TOLERANCE := 3
 global WUTHERING_NO_WINDOW_RESTART_SEC := 180
-global PAYLOAD_BUILD_VERSION := "5.42"
-global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.56"
-global __OKWW_MINIMIZE_SWEEP_REMAINING := 0
-global __OKWW_MINIMIZE_SWEEP_CONTEXT := ""
-global LAST_OKWW_F11_FAILURE_CODE := ""
-global LAST_OKWW_F11_FAILURE_DETAIL := ""
-global __OKWW_MAIN_UI_PROBE_CACHE := Map()
+global PAYLOAD_BUILD_VERSION := "5.43"
+global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.57"
 global LAST_INPUT_ACTIVATION_FAILURE_CODE := ""
 global LAST_INPUT_ACTIVATION_FAILURE_DETAIL := ""
 global SERVER_SCHEDULE_ENABLED := false
@@ -1149,7 +1142,7 @@ OnRemoteControlStateChanged(state, command := "") {
         REMOTE_STOP_IN_PROGRESS := true
         try RC_SetPausedFlag(false)
         WriteLog("遠端控制：收到 STOP，開始完整關閉流程", "WARN")
-        ShowTip("⏹ 遠端關閉中：腳本/遊戲/OKWW/LRMCAI", 1800)
+        ShowTip("⏹ 遠端關閉中：腳本/遊戲/LRMCAI", 1800)
         ; 直接執行關閉流程，避免在收尾等待中先 ExitApp 導致計時器回呼來不及執行。
         ShutdownGameLrmcOkww(false, "WEB_MANUAL")
         return
@@ -1342,7 +1335,7 @@ RemoteRunResumeHookTick(generationNonce := 0) {
             return
 
         loginTemplate := A_ScriptDir "\登入.png"
-        loginDetected := false
+        clickedLoginBackup := false
         if FileExist(loginTemplate) {
             ; 登入.png 只是「帳號在其他地方登入」後的重新登入備援。
             ; RUN 只做一次背景 client 檢查；一般畫面沒有此模板時立即繼續
@@ -1360,7 +1353,6 @@ RemoteRunResumeHookTick(generationNonce := 0) {
                 finally ReleaseRemoteHookGenerationGuard(&clickGenerationMutex)
                 if clickedLoginBackup {
                     WriteLog("遠端RUN：命中異地登入備援畫面，已完成登入.png 點擊")
-                    WaitLoginScreenClearedByOcrAndCenterClick(hwnd, 40, "RUN", generationNonce)
                     if !IsRemoteHookGenerationCurrent("RUN", generationNonce,
                         "遠端RUN備援登入處理後")
                         return
@@ -1379,7 +1371,9 @@ RemoteRunResumeHookTick(generationNonce := 0) {
             return
         }
 
-        if !WaitEscMenuOCR(hwnd, 90) {
+        ready := clickedLoginBackup ? WaitGameReadyAfterConnect(hwnd,150,generationNonce).ok
+            : WaitEscMenuOCR(hwnd, 90, generationNonce)
+        if !ready {
             WriteLog("遠端RUN：未檢測到 icon_main.png，略過送出 Ctrl+F1", "WARN")
             return
         }
@@ -1470,91 +1464,6 @@ IsLoginScreenByOcr(hwnd) {
     return false
 }
 
-WaitLoginScreenClearedByOcrAndCenterClick(hwnd, timeoutSec := 40,
-    expectedState := "", generationNonce := 0) {
-    if !hwnd {
-        WriteLog("遠端RUN：無遊戲視窗，略過登入畫面 OCR 檢測", "WARN")
-        return false
-    }
-
-    ; 先等登入畫面出現（點擊按鈕後畫面需要短暫切換，最多 30 秒）
-    deadline30 := MonotonicTickMs() + 30000
-    loginScreenFound := false
-    while (MonotonicTickMs() < deadline30) {
-        if (expectedState != ""
-            && !IsRemoteHookGenerationCurrent(expectedState, generationNonce))
-            return false
-        if IsLoginScreenByOcr(hwnd) {
-            loginScreenFound := true
-            break
-        }
-        RawSleep(400)
-    }
-
-    if !loginScreenFound {
-        WriteLog("遠端RUN：點擊登入按鈕後 30 秒內未偵測到登入畫面（OCR），繼續後續流程", "INFO")
-        return true
-    }
-    WriteLog("遠端RUN：OCR 偵測到登入畫面，開始以中心點擊直到消失")
-
-    deadline := MonotonicTickMs() + timeoutSec * 1000
-    attempts := 0
-    while (MonotonicTickMs() < deadline) {
-        if (expectedState != ""
-            && !IsRemoteHookGenerationCurrent(expectedState, generationNonce))
-            return false
-        RawSleep(2000)
-        if !IsLoginScreenByOcr(hwnd) {
-            WriteLog("遠端RUN：登入畫面已消失（OCR 確認），共點擊 " attempts " 次")
-            return true
-        }
-
-        if (expectedState != ""
-            && !IsRemoteHookGenerationCurrent(expectedState, generationNonce))
-            return false
-        attempts += 1
-        clickGenerationMutex := 0
-        if (expectedState != ""
-            && !AcquireRemoteHookGenerationGuard(expectedState, generationNonce,
-                &clickGenerationMutex, "遠端RUN中心點擊"))
-            return false
-        try clickedCenter := ClickWutheringCenterPoint(hwnd)
-        finally ReleaseRemoteHookGenerationGuard(&clickGenerationMutex)
-        if clickedCenter {
-            WriteLog("遠端RUN：登入畫面仍存在（OCR），已執行第 " attempts " 次中心點擊")
-        } else {
-            ; 下層已完成一次完整的桌面、PID、前景與命中視窗驗證。
-            ; 同一輪立即重點一次無法解除 foreground lock，反而可能在視窗切換時誤點。
-            WriteLog("遠端RUN：中心點擊安全驗證未通過，本輪不重複送出滑鼠輸入", "WARN")
-        }
-        RawSleep(300)
-    }
-
-    WriteLog("遠端RUN：登入畫面在 " timeoutSec " 秒內未消失（OCR），後續仍嘗試主畫面檢測", "WARN")
-    return false
-}
-
-ClickWutheringCenterPoint(hwnd := 0) {
-    if !hwnd
-        hwnd := GetWutheringGameHwnd()
-    if !hwnd
-        hwnd := WaitForWutheringGameWindow(8)
-    if !hwnd
-        return false
-
-    ; 使用遊戲客戶區相對座標點擊，避免點到視窗外。
-    try WinGetClientPos(&cx, &cy, &cw, &ch, "ahk_id " hwnd)
-    catch
-        return false
-
-    if (cw <= 0 || ch <= 0)
-        return false
-
-    centerX := cw // 2
-    centerY := ch // 2
-    return ServerClickClient(hwnd, centerX, centerY)
-}
-
 PauseAuxManagedScriptsOnRemotePause() {
     global __REMOTE_PAUSED_AUX_PIDS
 
@@ -1597,7 +1506,7 @@ ResumeAuxManagedScriptsAfterRemoteRun() {
 EnumerateAuxManagedAhkProcesses() {
     currentPid := DllCall("GetCurrentProcessId")
     result := []
-    wantedNames := ["聲骸合成.ahk", "自動開啟OKWW.ahk", "開啟LRMC.ahk"]
+    wantedNames := ["開啟LRMC.ahk"]
 
     try {
         for proc in ComObjGet("winmgmts:").ExecQuery("Select * from Win32_Process where Name like '%AutoHotkey%'") {
@@ -2385,7 +2294,6 @@ if !FileExist(AhkExe) {
 }
 WriteLog("成功找到 AutoHotkey: " AhkExe)
 
-okwwExe := "OK-WW.exe"   ; 由工作管理員確認
 
 ; ===== 路徑處理（優先使用打包啟動器設定的環境變數）=====
 dataDir := RuntimeFiles_ConfigDir()
@@ -2425,7 +2333,7 @@ if (EnvGet("WUTHERING_RESTART_REQUEST") != "") {
     }
 }
 if CLEANUP_RECORDINGS_ONLY {
-    WriteLog("錄影清理模式完成，不啟動遊戲、OKWW、LRMCAI、效能採集或遠端控制")
+    WriteLog("錄影清理模式完成，不啟動遊戲、LRMCAI、效能採集或遠端控制")
     ExitApp
 }
 WriteLog("OCR 模型設定=" RapidOcr.DescribeDefaultModels())
@@ -2481,14 +2389,14 @@ MAX_RESTART_COUNT := ToIntRange(
     IniReadSafe(CFG_FILE, "restart_tracking", "max_restart_count", "10"), 10, 1, 50)
 global restartCount := Integer(IniReadSafe(CFG_FILE, "restart_tracking", "auto_restart_count", "0"))
 
-; 檢查是否為重啟模式（遊戲更新後需要重新啟動OKWW）
+; 遊戲更新後重啟時沿用原先的登入流程。
 isRestart := false
 isNextServerCycle := false
 isRemoteServerSwitchCycle := false
 global CRASH_RESTART_MODE := false
 if A_Args.Length > 0 && A_Args[1] = "restart" {
     isRestart := true
-    WriteLog("檢測到重啟模式，遊戲更新後將重新啟動OKWW")
+    WriteLog("檢測到重啟模式，遊戲更新後將重新登入")
     prevReason := Trim(IniReadSafe(CFG_FILE, "restart_tracking", "last_restart_reason", ""), " `t`r`n")
     prevTime := Trim(IniReadSafe(CFG_FILE, "restart_tracking", "last_restart_time", ""), " `t`r`n")
     prevCode := Trim(IniReadSafe(CFG_FILE, "restart_tracking", "last_restart_code", "UNSPECIFIED"), " `t`r`n")
@@ -2603,11 +2511,10 @@ if (MAIL_NOTIFY_ENABLED && gate.mode = "normal") {
         WriteLog("開始通知信寄送失敗: " startMailResult.message, "WARN")
 }
 
-; 1) 先處理鳴潮更新／登入，OKWW 之後再啟動
+; 1) 先處理鳴潮更新／登入
 maxUpdateLoops := 3
 updateLoops := 0
 loginDetected := false
-okwwStarted := false
 updateRecoveryActive := false
 updateRecoveryStartTick := 0
 noWindowLoopCount := 0
@@ -2632,7 +2539,7 @@ WriteStep("鳴潮檢查", "更新與登入流程")
 
 loop {
     ; The game update dialog must be inspected before requiring login readiness.
-    ; Login/F11 call sites keep the strict default gate.
+    ; 連接前另外套用完整維護門檻。
     if !GM_WaitForLoginGate(false,true)
         ExitApp
     loginDetected := false
@@ -2686,7 +2593,7 @@ loop {
     }
 
     if (detectState = "position_failed") {
-        WriteLog("鳴潮視窗未能在期限內安全定位到右上角；不執行後續 OCR／OKWW", "ERROR")
+        WriteLog("鳴潮視窗未能在期限內安全定位到右上角；不執行後續 OCR", "ERROR")
         RequestRestart(
             "同一個有效鳴潮主視窗已穩定出現，但 20 秒內仍無法驗證位於所在螢幕工作區右上角且尺寸不變",
             "ERROR", CRASH_RESTART_MODE, "GAME_WINDOW_POSITION_FAILED", "鳴潮視窗定位")
@@ -2703,16 +2610,13 @@ loop {
     updateRecoveryActive := false
     break
 }
-
-; 登入畫面時：先做伺服器切換（如有設定），再交由 OKWW 接手點擊流程
+; 排程只在確認登入頁後切服，連接前仍須重新驗證。
 serverSwitchOk := true
 if (loginDetected) {
     hwndLogin := GetWutheringGameHwnd()
     if !hwndLogin {
         hwndLogin := WaitForWutheringGameWindow(20)
     }
-
-    ; 先切換伺服器，再啟動 OKWW。
     if hwndLogin {
         if GM_GameMaintenanceProbe(hwndLogin,true) {
             maintenanceRecovery := GM_WaitForMaintenanceRecovery()
@@ -2731,141 +2635,46 @@ if (loginDetected) {
     }
 
     if !serverSwitchOk {
-        WriteLog("伺服器切換失敗（重試後仍未由登入頁 OCR 證明成功），停止本輪，禁止 OKWW 進入錯服", "ERROR")
+        WriteLog("區服未連續確認，禁止連接", "ERROR")
         ShowTip("❌ 切服驗證失敗，停止避免進錯服", 2200)
         RequestRestart(
-            "目標伺服器=" CURRENT_SERVER_TARGET "；三次切換後仍無法由登入頁區服標籤連續兩次確認，已禁止 OKWW 接手登入",
+            "目標伺服器=" CURRENT_SERVER_TARGET "；三次切換後仍無法由登入頁區服標籤連續兩次確認，已禁止連接",
             "ERROR", CRASH_RESTART_MODE, "SERVER_SWITCH_VERIFY_FAILED", "伺服器切換後置驗證")
         return
     }
 
-    WriteLog("登入畫面階段啟動 OKWW；一般「点击连接」交由 OKWW F11 接手，登入.png 僅保留作帳號異地登入後的重新登入備援")
-    ClickTemplateIfFound(A_ScriptDir "\0510.png")
-    ClickTemplateIfFound(A_ScriptDir "\登入.png")
-    okwwResult := StartOKWWFlowWithLocalRecovery(isRestart, "登入畫面階段")
-    okwwStarted := okwwResult.ok
-    if !okwwStarted {
-        WriteLog("登入畫面 OKWW 接管失敗：" okwwResult.reason
-            "，停止本輪避免誤報遊戲主畫面超時", "ERROR")
-        RequestRestart(
-            okwwResult.reason,
-            "ERROR", CRASH_RESTART_MODE, okwwResult.code, okwwResult.stage)
-        return
-    }
-    WriteLog("已在驗證過的 OKWW 前景嘗試注入 F11；這裡不宣告 OKWW 已處理，後續以遊戲主畫面驗證實際效果")
 }
-
-; 2) 登入後啟動 OKWW 並確認啟動成功
-if !okwwStarted {
-    WriteLog("遊戲可操作驗證通過前，不提前宣告登入完成")
-}
-
-; 3) 用主畫面模板比對驗證遊戲是否可操作（去抖動）。
-;    登入畫面已在 OKWW 正確前景嘗試注入 F11 時：先背景等待 20 秒，未就緒才點一次遊戲客戶區正中央，
-;    再背景等待 30 秒。若遊戲視窗仍存在，代表可能已進入較慢的載入階段，追加 150 秒寬限；
-;    不可在載入畫面尚未完成時重啟，否則會反覆把載入進度歸零。
+; 原已在主畫面只做穩定驗證；未知狀態不授權連接。
 gameHwnd := GetWutheringGameHwnd()
-gameReadyResult := {
-    ok: false,
-    centerClicked: false,
-    phase: "not_started",
-    clickFailureCode: "",
-    clickFailureDetail: "",
-    loadingGraceUsed: false,
-    loadingGraceSec: 0,
-    loadingState: "not_checked",
-    gameWindowAlive: false
+gameReadyResult := loginDetected ? WaitGameReadyAfterConnect(gameHwnd)
+    : {ok:WaitEscMenuOCR(gameHwnd,90),phase:"initial"}
+if !gameReadyResult.ok && GM_GAME_MAINTENANCE_HIT {
+    gameReadyResult := GM_WaitForMaintenanceRecovery()
+    if gameReadyResult.phase = "stopped"
+        ExitApp
 }
-if okwwStarted {
-    WriteLog("開始 OKWW F11 後遊戲就緒驗證：背景等待 20 秒 → 必要時中心左鍵 → 再等待 30 秒；遊戲仍存活時追加 150 秒載入寬限")
-    gameReadyResult := WaitGameReadyAfterOkwwF11(gameHwnd, 20, 30, 150)
-} else {
-    WriteLog("開始主畫面模板驗證（最多 90 秒）...")
-    gameReadyResult.ok := WaitEscMenuOCR(gameHwnd, 90)
-    gameReadyResult.phase := gameReadyResult.ok ? "initial_ready" : "initial_timeout"
-}
-
-if !gameReadyResult.ok {
-    if GM_GAME_MAINTENANCE_HIT {
-        gameReadyResult := GM_WaitForMaintenanceRecovery()
-        if (gameReadyResult.phase = "stopped")
-            ExitApp
-    }
-}
-
-if !gameReadyResult.ok {
-    WriteLog("鳴潮無法使用或超時，觸發重啟機制", "ERROR")
-    ShowTip("⚠️ 鳴潮無法使用，重新啟動...", 3000)
-    Sleep 3000
-    if okwwStarted {
-        clickDetail := gameReadyResult.centerClicked
-            ? "已成功對遊戲客戶區正中央送出一次滑鼠左鍵"
-            : "未能對遊戲客戶區正中央送出滑鼠左鍵"
-        gameReadyCode := "GAME_READY_AFTER_OKWW_F11_TIMEOUT"
-        activationDetail := ""
-        if !gameReadyResult.centerClicked {
-            gameReadyCode := (gameReadyResult.HasOwnProp("clickFailureCode")
-                && gameReadyResult.clickFailureCode != "")
-                ? gameReadyResult.clickFailureCode : "GAME_CENTER_INPUT_NOT_READY"
-            if (gameReadyResult.HasOwnProp("clickFailureDetail")
-                && gameReadyResult.clickFailureDetail != "")
-                activationDetail := "；輸入失敗細節=" gameReadyResult.clickFailureDetail
-        }
-        graceDetail := ""
-        if (gameReadyResult.HasOwnProp("loadingGraceUsed") && gameReadyResult.loadingGraceUsed) {
-            graceDetail := "；第二階段後確認遊戲視窗仍存活，已追加 "
-                . gameReadyResult.loadingGraceSec . " 秒載入寬限"
-                . "；邊界畫面狀態=" . gameReadyResult.loadingState
-                . "；寬限結束視窗=" . (gameReadyResult.gameWindowAlive ? "仍存在" : "已消失")
-        }
-        if (gameReadyResult.phase = "game_window_missing_before_grace")
-            gameReadyCode := "GAME_WINDOW_MISSING_AFTER_OKWW_F11"
-        gameReadyStage := !gameReadyResult.centerClicked
-            ? "鳴潮中心點擊（OKWW F11 後）" : "OKWW F11 後遊戲就緒"
-        RequestRestart(
-            "已在驗證過的 OKWW 前景嘗試注入 F11；先等待 20 秒仍未檢測到主畫面，" clickDetail
-                "；其後再等待 30 秒仍未通過主畫面模板驗證" graceDetail activationDetail,
-            "ERROR", CRASH_RESTART_MODE, gameReadyCode, gameReadyStage)
-    } else {
-        RequestRestart(
-            "鳴潮視窗存在，但主畫面／可操作模板在 90 秒內未通過驗證",
-            "ERROR", CRASH_RESTART_MODE, "GAME_READY_CHECK_TIMEOUT", "遊戲可操作驗證")
-    }
+if !gameReadyResult.ok && InStr(gameReadyResult.phase,"connect_") = 1 {
+    if REMOTE_STOP_IN_PROGRESS || EXITING_FROM_TRAY || __RESTART_IN_PROGRESS || __NEXTSERVER_RESTART || __CLEAN_FINAL_EXIT_REQUESTED
+        || REMOTE_SERVER_SWITCH_PENDING || REMOTE_UPDATE_RESTART_NONCE
+        return
+    ; 常駐模式下 return 不會觸發 OnExit；只封口本輪錄影，不改遠端意圖或清場。
+    try TryStopScreenRecording("連接未確認：" gameReadyResult.phase)
+    ; 封口可能耗時；後來的控制命令優先顯示自身狀態。
+    if REMOTE_STOP_IN_PROGRESS || EXITING_FROM_TRAY || __RESTART_IN_PROGRESS || __NEXTSERVER_RESTART || __CLEAN_FINAL_EXIT_REQUESTED
+        || REMOTE_SERVER_SWITCH_PENDING || REMOTE_UPDATE_RESTART_NONCE || RC_IsPaused()
+        return
+    notice := "本輪已停止，保留遊戲：" gameReadyResult.phase "。請確認遊戲前景、區服及唯一連接按鈕，排除問題後手動重新啟動腳本。"
+    WriteStep("鳴潮連接",notice,"WARN")
+    ShowTip(notice,30000)
     return
 }
-if (okwwStarted && IsObject(okwwResult) && !GM_Value(okwwResult,"resumed",false)) {
-    okwwResult.f11EffectConfirmed := true
-    WriteStepResult("OKWW F11效果", true,
-        "F11 鍵盤注入後，鳴潮主畫面已通過同一 HWND/PID 的穩定模板驗證")
-    WriteLog("OKWW F11 效果後置條件已通過：鳴潮主畫面穩定可操作")
+if !gameReadyResult.ok {
+    RequestRestart("遊戲主畫面未穩定通過；階段=" gameReadyResult.phase,
+        "ERROR", CRASH_RESTART_MODE, "GAME_READY_CHECK_TIMEOUT", "遊戲可操作驗證")
+    return
 }
-readyDetail := (okwwStarted && gameReadyResult.centerClicked)
-    ? "OKWW F11 後中心點擊恢復，模板比對通過"
-    : "模板比對通過"
-WriteStep("遊戲可操作驗證", readyDetail)
-
-; 4) 只有在可操作驗證通過後，才啟動 OKWW（避免過早啟動）
-if !okwwStarted {
-    WriteLog("遊戲已可操作，開始啟動 OKWW...")
-    WriteStep("啟動OKWW", isRestart ? "重啟模式" : "一般模式")
-    ClickTemplateIfFound(A_ScriptDir "\0510.png")
-    ClickTemplateIfFound(A_ScriptDir "\登入.png")
-    okwwResult := StartOKWWFlowWithLocalRecovery(isRestart, "遊戲可操作後")
-    okwwStarted := okwwResult.ok
-    if !okwwStarted {
-        WriteLog("遊戲可操作後啟動 OKWW 失敗：" okwwResult.reason
-            "，停止後續聲骸／LRMCAI 流程", "ERROR")
-        RequestRestart(
-            okwwResult.reason,
-            "ERROR", CRASH_RESTART_MODE, okwwResult.code, okwwResult.stage)
-        return
-    }
-    WriteLog("遊戲原本已在主畫面：OKWW F11 僅能確認在正確前景完成鍵盤注入，無可觀察畫面變化可證明 OKWW 已處理；繼續流程但不誤報為登入成功", "WARN")
-}
-
-; streak 只追蹤「是否能安全取得前景並注入輸入」，不是 OKWW 是否實際處理 F11。
-; 登入入口另由上面的遊戲主畫面後置條件確認效果；遊戲原已就緒時只確認前景輸入能力恢復。
-ResetForegroundInputFailureStreak("遊戲可操作驗證與 OKWW 前景輸入條件均已通過")
+WriteStep("遊戲可操作驗證","同一視窗及程序連續通過主畫面模板")
+ResetForegroundInputFailureStreak("遊戲主畫面驗證通過")
 if !GM_WaitForLoginGate()
     ExitApp
 GM_MarkReady()
@@ -2877,91 +2686,27 @@ if (gate.mode = "managed_update") {
     }
 }
 
-; 5) 執行聲骸合成流程
-WriteLog("啟動聲骸合成腳本...")
-WriteStep("啟動聲骸合成", "等待完成或重啟標記")
-ShowTip("🔧 正在執行聲骸合成...", 1500)
-; 額外等待確保OKWW啟動後鳴潮完全穩定
-WriteLog("等待OKWW初始化完成，確保遊戲穩定...")
-Sleep 20000  ; 再等20秒，確保鳴潮完全穩定
-try {
-    Run('"' AhkExe '" "' A_ScriptDir '\聲骸合成.ahk"')
-    WriteLog("聲骸合成腳本已啟動")
-    
-    ; 等待聲骸合成完成（檢查進程是否還在運行）
-    maxWaitTime := 1800000  ; 最多等待30分鐘
-    startTime := MonotonicTickMs()
-    
-    Sleep 5000  ; 先等5秒讓腳本啟動
-    
-    ; 持續檢查聲骸合成進程是否還在運行
-    while (MonotonicTickMs() - startTime < maxWaitTime) {
-        found := false
-        try {
-            for proc in ComObjGet("winmgmts:").ExecQuery("Select * from Win32_Process") {
-                try {
-                    if (InStr(proc.Name, "AutoHotkey")) {
-                        cmdLine := proc.CommandLine
-                        if (InStr(cmdLine, "聲骸合成.ahk")) {
-                            found := true
-                            break
-                        }
-                    }
-                } catch {
-                    continue
-                }
-            }
-        } catch as e {
-            WriteLog("檢查聲骸合成進程時出錯: " e.Message, "WARN")
-        }
-        
-        if (!found) {
-            WriteLog("聲骸合成子程序已退出，核對結果旗標")
-            
-            ; 檢查是否有重啟標記
-            flagFile := dataDir "\synthesis_restart.flag"
-            if FileExist(flagFile) {
-                WriteLog("偵測到聲骸合成要求重啟，刪除標記並觸發重啟機制", "WARN")
-                flagReason := ""
-                try flagReason := Trim(FileRead(flagFile, "UTF-8"), " `t`r`n")
-                try FileDelete(flagFile)
-                Sleep 2000
-                detail := "聲骸合成回報重啟旗標 synthesis_restart.flag"
-                if (flagReason != "")
-                    detail .= "；旗標內容=" flagReason
-                RequestRestart(detail, "WARN", CRASH_RESTART_MODE, "SYNTHESIS_RESTART_FLAG", "聲骸合成")
-                return
-            }
-            WriteLog("聲骸合成子程序已結束，未回報重啟旗標")
-            break
-        }
-
-        Sleep 2000  ; 每2秒檢查一次
-    }
-    
-    if (MonotonicTickMs() - startTime >= maxWaitTime) {
-        WriteLog("聲骸合成超時，觸發重啟機制", "ERROR")
-        ShowTip("⚠️ 聲骸合成超時，重新啟動...", 3000)
-        Sleep 3000
-        RequestRestart(
-            "聲骸合成子腳本等待超過 " Round(maxWaitTime / 1000) " 秒仍未完成",
-            "ERROR", CRASH_RESTART_MODE, "SYNTHESIS_TIMEOUT", "聲骸合成")
-        return
-    }
-    
-} catch as e {
-    WriteLog("聲骸合成腳本啟動失敗，跳過並繼續後續流程: " e.Message, "ERROR")
-    ShowTip("⚠️ 聲骸合成啟動失敗，繼續執行...", 2000)
-    Sleep 2000
-}
-
-; 4) 啟動 LRMC 管理腳本（由該腳本負責LRMC的啟動與管理）
+; 2) 主畫面已穩定且維護閘門放行，直接交給 LRMCAI。只有已開始的中斷任務才帶 resume。
 WriteLog("啟動 LRMC 管理腳本...")
 WriteStep("啟動LRMC", "交由開啟LRMC.ahk 控制")
 lrmcCmd := '"' AhkExe '" "' A_ScriptDir '\開啟LRMC.ahk"'
 if (CRASH_RESTART_MODE)
     lrmcCmd .= ' resume'
-Run(lrmcCmd)
+; 維護通知或錄影啟動期間仍可能收到遠端指令。等待時允許計時器運作，
+; 只在最後核對與派送間暫停插入，避免舊流程在停止或切服後又開啟管理腳本。
+loop {
+    Sleep 0
+    lrmcLaunchCritical := Critical("On")
+    try {
+        if REMOTE_STOP_IN_PROGRESS || EXITING_FROM_TRAY || __RESTART_IN_PROGRESS || __NEXTSERVER_RESTART
+            || __CLEAN_FINAL_EXIT_REQUESTED || REMOTE_SERVER_SWITCH_PENDING || REMOTE_UPDATE_RESTART_NONCE
+            return
+        if REMOTE_CONTROL_ACTIVE && RC_IsPaused()
+            continue
+        Run(lrmcCmd)
+        break
+    } finally Critical(lrmcLaunchCritical)
+}
 ShowTip("🟢 已啟動 LRMC 管理腳本", 3000)
 
 
@@ -2977,923 +2722,6 @@ ExitApp
 
 
 ; ======================== 函式區 ========================
-
-; OKWW 自動戰鬥 OCR 在同一個最終視窗內檢查兩次。
-; 兩次仍無法確認時直接對該視窗嘗試注入 F11，不再局部重啟 OKWW，避免重複開出多個視窗。
-StartOKWWFlowWithLocalRecovery(isRestart, entryStage := "") {
-    global LAST_OKWW_F11_FAILURE_CODE, LAST_OKWW_F11_FAILURE_DETAIL
-
-    maintenanceEntry := GM_PrepareOkwwEntry()
-    if maintenanceEntry = "stop"
-        ExitApp
-    if maintenanceEntry = "resumed"
-        return {ok:true,resumed:true,f11InputAttempted:false,f11EffectConfirmed:false,code:"",stage:"維護接續原 OKWW",reason:""}
-
-    firstResult := StartOKWWFlow(isRestart)
-    if !IsOkwwAutoBattleCheckFailure(firstResult)
-        return firstResult
-
-    stageText := entryStage != "" ? entryStage : "未指定入口"
-    fallbackHwnd := firstResult.HasOwnProp("okwwHwnd") ? firstResult.okwwHwnd : 0
-    WriteLog("OKWW 自動戰鬥同一視窗連續兩次 OCR 未能確認；不重啟 OKWW，直接嘗試注入 F11"
-        " | hwnd=" fallbackHwnd " | entry=" stageText, "WARN")
-    WriteStep("OKWW OCR降級", "兩次未確認，沿用同一最終視窗嘗試注入 F11 | entry=" stageText, "WARN")
-
-    fallbackSent := false
-    if fallbackHwnd {
-        topmostCtx := PrepareOkwwTopmostOperation(fallbackHwnd)
-        try fallbackSent := SendF11ToOkwwWithTransientForegroundRetry(
-            fallbackHwnd, "OCR降級F11")
-        finally RestoreTopmostAfterOkwwOperation(topmostCtx)
-    }
-
-    if fallbackSent {
-        WriteLog("OCR 降級已在 OKWW 正確前景完成 F11 鍵盤注入嘗試，等待 2 秒後開始最小化掃描；不宣告 OKWW 已處理，登入入口另由遊戲主畫面驗證", "WARN")
-        Sleep 2000
-        ScheduleOkwwMinimizeSweeps("OCR降級F11")
-        WriteStepResult("OKWW輸入前置", true, "同一視窗兩次 OCR 未確認；已在驗證前景嘗試注入 F11 並排程最小化（效果未在此宣告）")
-        return {
-            ok: true,
-            f11InputAttempted: true,
-            f11EffectConfirmed: false,
-            code: "",
-            stage: "OKWW輸入前置完成（OCR降級）",
-            reason: ""
-        }
-    }
-
-    WriteLog("同一 OKWW 視窗兩次 OCR 未確認後，直接 F11 亦發送失敗；交由原 RequestRestart", "ERROR")
-    return {
-        ok: false,
-        code: (LAST_OKWW_F11_FAILURE_CODE != ""
-            ? LAST_OKWW_F11_FAILURE_CODE : "OKWW_F11_SEND_FAILED"),
-        stage: "OKWW快捷鍵發送（OCR降級）",
-        reason: Format("OKWW 同一最終視窗連續兩次無法由 OCR 確認自動戰鬥；直接注入 F11 的安全條件亦失敗；hwnd={1}；entry={2}", fallbackHwnd, stageText)
-            . (LAST_OKWW_F11_FAILURE_DETAIL != ""
-                ? "；F11失敗細節=" LAST_OKWW_F11_FAILURE_DETAIL : "")
-    }
-}
-
-IsOkwwAutoBattleCheckFailure(result) {
-    return IsObject(result) && result.HasOwnProp("ok") && !result.ok
-        && result.HasOwnProp("code") && result.code = "OKWW_AUTOBATTLE_CHECK_FAILED"
-}
-
-; DeskIn、通知視窗或使用者短暫切換視窗可能剛好落在最後 150ms 的
-; SendEvent 安全重驗點。目標 HWND/PID 仍健康時先對同一視窗重新取得前景，
-; 不要因單次瞬間搶焦點就關閉遊戲、OKWW 與整個流程。
-SendF11ToOkwwWithTransientForegroundRetry(okwwHwnd, context := "") {
-    global LAST_OKWW_F11_FAILURE_CODE, LAST_OKWW_F11_FAILURE_DETAIL
-
-    attempt := 0
-    loop {
-        if SendF11ToOkww(okwwHwnd)
-            return true
-
-        failureCode := LAST_OKWW_F11_FAILURE_CODE
-        if failureCode = "MAINTENANCE_GATE_CHANGED" {
-            if !GM_WaitForLoginGate(true)
-                ExitApp
-            continue ; notice/clock/schedule waits are not foreground errors or restarts
-        }
-        attempt += 1
-        if !IsForegroundInputFailureCode(failureCode)
-            return false
-        if (failureCode = "INTERACTIVE_DESKTOP_UNAVAILABLE")
-            return false
-        if (attempt >= 3)
-            break
-        if !okwwHwnd || !WinExist("ahk_id " okwwHwnd)
-            return false
-
-        WriteLog("OKWW F11 遇到瞬間前景搶占；保留同一 HWND/PID，等待後重試"
-            " | attempt=" attempt "/3 context=" context
-            " | code=" failureCode " detail=" LAST_OKWW_F11_FAILURE_DETAIL, "WARN")
-        RawSleep(1200)
-    }
-
-    WriteLog("OKWW F11 同一健康視窗的前景重試已用盡；交由既有恢復政策處理"
-        " | attempts=3 context=" context " | code=" LAST_OKWW_F11_FAILURE_CODE
-        " detail=" LAST_OKWW_F11_FAILURE_DETAIL, "ERROR")
-    return false
-}
-
-; ★ OKWW 啟動＋前置流程（啟動 → 等待最終主視窗 → F11 → 最小化）
-StartOKWWFlow(isRestart) {
-    global LAST_OKWW_F11_FAILURE_CODE, LAST_OKWW_F11_FAILURE_DETAIL
-
-    WriteStep("OKWW流程", "入口 isRestart=" (isRestart ? "1" : "0"))
-    WriteLog("啟動 OKWW 管理腳本...")
-    managerLaunchError := ""
-    if isRestart {
-        ShowTip("🔄 重啟模式：重新啟動 OKWW", 1500)
-        Sleep 1500
-    }
-    ; 啟動前先記錄所有既有最終視窗。既有視窗只能由本次 manager 以 nonce
-    ; handoff 明確回報；無 handoff 時仍允許唯一的 snapshot 外新 final 視窗。
-    okwwBaseline := CaptureOkwwFinalWindowSignatures()
-    ; MyTUF 實機從啟動器到完整 pythonw 主程式曾花約 70 秒。管理器本身可等
-    ; 180 秒，主流程再多保留啟動前置與 handoff 餘裕，總上限 210 秒。
-    maxAttempts := 210
-    handoffRequest := CreateOkwwManagerHandoffRequest(maxAttempts + 2)
-    ahkCommand := '"' AhkExe '" "' A_ScriptDir '\自動開啟OKWW.ahk"'
-        . ' --handoff-nonce "' handoffRequest.nonce '"'
-        . ' --handoff-path "' handoffRequest.path '"'
-        . ' --handoff-deadline "' handoffRequest.deadlineTick '"'
-    WriteLog("執行命令: " ahkCommand)
-    managerPid := 0
-    try {
-        Run(ahkCommand, , , &managerPid)
-        WriteLog("OKWW 管理腳本啟動成功" . (isRestart ? "（重啟模式）" : "")
-            . " | managerPid=" managerPid " baselineFinalWindows=" okwwBaseline.Count)
-    } catch as e {
-        managerLaunchError := e.Message
-        WriteLog("OKWW 管理腳本啟動失敗: " e.Message, "ERROR")
-    }
-    ShowTip("🟢 已啟動 OKWW 管理腳本" . (isRestart ? "（重新啟動）" : ""), 3000)
-
-    ; 等待最終 pythonw 主視窗穩定出現，避免誤把 ok-ww.exe 的啟動／升級視窗當成目標。
-    WriteLog("等待本次啟動的 OKWW 最終主視窗開啟，完成前景安全驗證後再嘗試注入 F11...")
-    okwwHwnd := 0
-    stableSignature := ""
-    stableHits := 0
-    ambiguousCandidateSeen := false
-    ambiguousCandidateCount := 0
-    attempt := 0
-    currentPID := DllCall("GetCurrentProcessId")
-    trustedHandoff := 0
-    handoffStatus := "pending"
-    managerExitObserved := false
-
-    try {
-        while (MonotonicTickMs() <= handoffRequest.deadlineTick && !okwwHwnd) {
-            attempt++
-            candidateHwnd := 0
-            candidateTitle := ""
-            candidateCount := 0
-            candidateSource := ""
-
-            if (!IsObject(trustedHandoff) && handoffStatus = "pending"
-                && FileExist(handoffRequest.path)) {
-                report := ReadAndValidateOkwwManagerHandoff(handoffRequest.path,
-                    handoffRequest.nonce)
-                if report.ok {
-                    trustedHandoff := report
-                    handoffStatus := "accepted:" report.result
-                    WriteLog("已驗證本次 OKWW manager handoff | result=" report.result
-                        " pid=" report.pid " hwnd=" report.hwnd " title=" report.title)
-                } else {
-                    if (report.HasOwnProp("ambiguousCount") && report.ambiguousCount > 1) {
-                        ambiguousCandidateSeen := true
-                        ambiguousCandidateCount := Max(ambiguousCandidateCount,
-                            report.ambiguousCount)
-                        handoffStatus := "ambiguous:" report.ambiguousCount
-                        WriteLog("OKWW manager handoff 證明同時存在多個 healthy final；拒絕選擇與 F11"
-                            " | candidates=" report.ambiguousCount, "ERROR")
-                        break
-                    }
-                    handoffStatus := "rejected:" report.reason
-                    WriteLog("拒絕 OKWW manager handoff；仍只允許 snapshot 外唯一新 final"
-                        " | reason=" report.reason, "ERROR")
-                    try FileDelete(handoffRequest.path)
-                }
-            }
-
-            if IsObject(trustedHandoff) {
-                liveReason := ""
-                liveCandidateCount := 0
-                if ValidateOkwwManagerHandoffTarget(trustedHandoff, &candidateTitle,
-                    &liveReason, &liveCandidateCount) {
-                    if (liveCandidateCount > 1) {
-                        ambiguousCandidateSeen := true
-                        ambiguousCandidateCount := Max(ambiguousCandidateCount,
-                            liveCandidateCount)
-                        handoffStatus := "ambiguous_live:" liveCandidateCount
-                        WriteLog("OKWW handoff 穩定確認期間出現多個 healthy final；拒絕選擇與 F11"
-                            " | candidates=" liveCandidateCount, "ERROR")
-                        break
-                    }
-                    candidateHwnd := trustedHandoff.hwnd
-                    candidateCount := 1
-                    candidateSource := "handoff:" trustedHandoff.result
-                } else {
-                    handoffStatus := "target_lost:" liveReason
-                    WriteLog("OKWW manager handoff 目標在穩定確認前失效；改回只等待 snapshot 外新 final"
-                        " | pid=" trustedHandoff.pid " hwnd=" trustedHandoff.hwnd
-                        " reason=" liveReason, "ERROR")
-                    trustedHandoff := 0
-                }
-            }
-
-            ; manager 無回報、回報失敗或 no-upgrade 提早退出時，仍可接受本次啟動後
-            ; 唯一新出現的 final；baseline 內既有視窗絕不靠掃描接納。
-            if !candidateHwnd {
-                try candidateHwnd := FindBestOkwwFinalWindow(&candidateTitle, currentPID,
-                    okwwBaseline, true, &candidateCount)
-                candidateSource := candidateHwnd ? "snapshot_outside" : ""
-                if candidateHwnd {
-                    totalHealthyCount := CountUsableOkwwFinalWindows(&selectedIncluded,
-                        candidateHwnd)
-                    if (selectedIncluded && totalHealthyCount > candidateCount)
-                        candidateCount := totalHealthyCount
-                }
-            }
-
-            if (candidateCount > 1) {
-                ambiguousCandidateSeen := true
-                ambiguousCandidateCount := Max(ambiguousCandidateCount, candidateCount)
-                if (attempt = 1 || Mod(attempt, 5) = 0)
-                    WriteLog("本次 OKWW 啟動出現多個新最終主視窗，暫停選擇避免誤送 F11"
-                        " | candidates=" candidateCount " attempt=" attempt "/" maxAttempts, "ERROR")
-                candidateHwnd := 0
-                candidateTitle := ""
-            }
-
-            ; 列舉／驗證本身可能跨過 absolute deadline；逾時後不得再接受新候選。
-            if (MonotonicTickMs() > handoffRequest.deadlineTick) {
-                candidateHwnd := 0
-                break
-            }
-
-            if candidateHwnd {
-                candidatePid := 0
-                try candidatePid := WinGetPID("ahk_id " candidateHwnd)
-                candidateSignature := candidatePid "|" candidateHwnd
-                if (candidateSignature = stableSignature) {
-                    stableHits += 1
-                } else {
-                    stableSignature := candidateSignature
-                    stableHits := 1
-                }
-
-                WriteLog("找到 OKWW 最終主視窗，穩定確認 " stableHits "/2: hwnd="
-                    candidateHwnd " pid=" candidatePid " source=" candidateSource
-                    " title=" candidateTitle)
-                if (stableHits >= 2) {
-                    okwwHwnd := candidateHwnd
-                    break
-                }
-            } else {
-                stableSignature := ""
-                stableHits := 0
-            }
-
-            if (!managerExitObserved && managerPid > 0 && !ProcessExist(managerPid)) {
-                managerExitObserved := true
-                WriteLog("OKWW manager 已退出但尚無可接受 final；繼續等待 snapshot 外唯一新視窗"
-                    " | handoff=" handoffStatus " attempt=" attempt "/" maxAttempts, "WARN")
-            }
-
-            if (!okwwHwnd) {
-                if Mod(attempt, 5) = 0
-                    WriteLog("等待 OKWW 最終主視窗中：attempt=" attempt "/" maxAttempts
-                        " handoff=" handoffStatus)
-                remainingMs := handoffRequest.deadlineTick - MonotonicTickMs()
-                if (remainingMs > 0)
-                    Sleep Min(1000, remainingMs)
-            }
-        }
-    } finally {
-        CleanupOkwwManagerHandoffRequest(handoffRequest, managerPid)
-    }
-
-    if okwwHwnd {
-        finalHealthyCount := CountUsableOkwwFinalWindows(&finalSelectedIncluded, okwwHwnd)
-        if (!finalSelectedIncluded || finalHealthyCount > 1) {
-            ambiguousCandidateSeen := finalHealthyCount > 1
-            ambiguousCandidateCount := Max(ambiguousCandidateCount, finalHealthyCount)
-            WriteLog("OKWW 最終操作前候選集合已改變；拒絕發送 F11"
-                " | selected=" okwwHwnd " included=" (finalSelectedIncluded ? 1 : 0)
-                " candidates=" finalHealthyCount, "ERROR")
-            okwwHwnd := 0
-        }
-    }
-    
-    f11Sent := false
-    autoBattleConfirmed := false
-    if (okwwHwnd) {
-        topmostCtx := PrepareOkwwTopmostOperation(okwwHwnd)
-        try {
-            Loop 2 {
-                checkAttempt := A_Index
-                WriteLog("OKWW 自動戰鬥前置確認：attempt=" checkAttempt "/2")
-                if EnsureOkwwAutoBattleEnabled(okwwHwnd) {
-                    autoBattleConfirmed := true
-                    f11Sent := SendF11ToOkwwWithTransientForegroundRetry(
-                        okwwHwnd, "自動戰鬥確認後F11")
-                    break
-                }
-
-                if (checkAttempt < 2) {
-                    WriteLog("OKWW 自動戰鬥本次未能確認，等待後重試；尚未發送 F11", "WARN")
-                    Sleep 1200
-                }
-            }
-
-            if !f11Sent
-                WriteLog("OKWW 自動戰鬥連續 2 次未能確認，或 F11 發送失敗；交由同視窗 F11 降級處理", "WARN")
-        } finally {
-            RestoreTopmostAfterOkwwOperation(topmostCtx)
-        }
-    } else {
-        WriteLog("等待 " maxAttempts " 秒仍找不到可驗證的 OKWW 最終主視窗，未發送 F11"
-            " | managerPid=" managerPid " managerExited=" (managerExitObserved ? 1 : 0)
-            " baselineFinalWindows=" okwwBaseline.Count " handoff=" handoffStatus, "ERROR")
-    }
-    
-    if f11Sent {
-        WriteLog("已在 OKWW 正確前景完成 F11 鍵盤注入嘗試，等待 2 秒後最小化；不宣告 OKWW 已處理，登入入口另由遊戲主畫面驗證")
-        Sleep 2000
-        ScheduleOkwwMinimizeSweeps("自動戰鬥確認後F11")
-    } else {
-        WriteLog("F11 未成功送出，保留 OKWW 視窗供診斷，不執行最小化", "WARN")
-    }
-    WriteStepResult("OKWW輸入前置", f11Sent,
-        f11Sent ? "自動戰鬥已啟用、已在驗證前景嘗試注入 F11 並排程最小化（效果未在此宣告）" : "前置確認或 F11 輸入失敗")
-    if f11Sent {
-        return {
-            ok: true,
-            f11InputAttempted: true,
-            f11EffectConfirmed: false,
-            code: "",
-            stage: "OKWW輸入前置完成",
-            reason: ""
-        }
-    }
-
-    if !okwwHwnd {
-        if ambiguousCandidateSeen {
-            ambiguousReason := "目前全系統同時存在多個健康 OKWW pythonw final（最多 "
-                . ambiguousCandidateCount
-                . " 個，包含啟動前既有與本次新視窗）；為避免把 F11 送到錯誤實例而停止"
-            return {
-                ok: false,
-                code: "OKWW_FINAL_WINDOW_AMBIGUOUS",
-                stage: "等待OKWW最終主視窗",
-                reason: ambiguousReason
-            }
-        }
-        if (managerLaunchError != "") {
-            managerLaunchReason := "OKWW 管理腳本啟動失敗，且 "
-                . maxAttempts
-                . " 秒內未找到 snapshot 外唯一新 final："
-                . managerLaunchError
-            return {
-                ok: false,
-                code: "OKWW_MANAGER_LAUNCH_FAILED",
-                stage: "OKWW管理腳本啟動",
-                reason: managerLaunchReason
-            }
-        }
-        if InStr(handoffStatus, "rejected:") = 1 || InStr(handoffStatus, "target_lost:") = 1 {
-            invalidHandoffReason := "manager handoff 未通過 nonce/PID/HWND/identity/健康重驗，且 "
-                . maxAttempts
-                . " 秒內沒有 snapshot 外唯一新 final；status="
-                . handoffStatus
-            return {
-                ok: false,
-                code: "OKWW_MANAGER_HANDOFF_INVALID",
-                stage: "驗證OKWW管理腳本交接",
-                reason: invalidHandoffReason
-            }
-        }
-        if managerExitObserved {
-            managerExitReason := "OKWW manager 已退出且未留下有效 handoff；"
-                . maxAttempts
-                . " 秒內也沒有 snapshot 外唯一新 final；status="
-                . handoffStatus
-            return {
-                ok: false,
-                code: "OKWW_MANAGER_EXITED_WITHOUT_HANDOFF",
-                stage: "等待OKWW最終主視窗",
-                reason: managerExitReason
-            }
-        }
-        finalTimeoutReason := "OKWW manager 仍在執行或狀態未知，但 "
-            . maxAttempts
-            . " 秒內既無有效 handoff，也未找到 snapshot 外唯一新 final；status="
-            . handoffStatus
-        return {
-            ok: false,
-            code: "OKWW_FINAL_WINDOW_TIMEOUT",
-            stage: "等待OKWW最終主視窗",
-            reason: finalTimeoutReason
-        }
-    }
-
-    if !autoBattleConfirmed {
-        return {
-            ok: false,
-            code: "OKWW_AUTOBATTLE_CHECK_FAILED",
-            stage: "OKWW自動戰鬥確認",
-            reason: "已找到 OKWW 最終主視窗，但同一視窗連續 2 次無法確認自動戰鬥為已啟用",
-            okwwHwnd: okwwHwnd
-        }
-    }
-
-    return {
-        ok: false,
-        code: (LAST_OKWW_F11_FAILURE_CODE != ""
-            ? LAST_OKWW_F11_FAILURE_CODE : "OKWW_F11_SEND_FAILED"),
-        stage: "OKWW快捷鍵發送",
-        reason: "OKWW 自動戰鬥已確認啟用，但 F11 未能成功發送到最終主視窗"
-            . (LAST_OKWW_F11_FAILURE_DETAIL != ""
-                ? "；" LAST_OKWW_F11_FAILURE_DETAIL : "")
-    }
-}
-
-EnsureOkwwAutoBattleEnabled(okwwHwnd) {
-    if !okwwHwnd || !WinExist("ahk_id " okwwHwnd) {
-        WriteLog("OKWW 自動戰鬥檢查失敗：目標視窗已失效 | hwnd=" okwwHwnd, "ERROR")
-        return false
-    }
-
-    try {
-        unusableReason := ""
-        if !PrepareOkwwWindowForInput(okwwHwnd, &unusableReason) {
-            WriteLog("OKWW 自動戰鬥檢查失敗：最終視窗不可操作 | hwnd=" okwwHwnd
-                " reason=" unusableReason, "ERROR")
-            return false
-        }
-        if !ForceActivateWindowForInput(okwwHwnd, 3000, "OKWW 自動戰鬥檢查") {
-            WriteLog("OKWW 自動戰鬥檢查失敗：強化前景切換仍失敗 | hwnd=" okwwHwnd, "ERROR")
-            return false
-        }
-
-        clientW := 0
-        clientH := 0
-        WinGetClientPos(, , &clientW, &clientH, "ahk_id " okwwHwnd)
-
-        dpi := 96
-        try dpi := DllCall("user32\GetDpiForWindow", "ptr", okwwHwnd, "uint")
-        scale := dpi > 0 ? dpi / 96.0 : 1.0
-
-        minW := Round(700 * scale)
-        minH := Round(400 * scale)
-        if (clientW < minW || clientH < minH) {
-            WriteLog("OKWW 自動戰鬥檢查失敗：視窗尺寸過小 | client="
-                clientW "x" clientH " dpi=" dpi, "ERROR")
-            return false
-        }
-
-        ocr := RapidOcr()
-        navResult := CaptureOkwwOcr(okwwHwnd, ocr, "尋找實時／即時觸發")
-        navMatch := FindOkwwRealtimeTriggerOcrBlock(navResult, scale)
-        navX := 0
-        navY := 0
-        navSource := "ocr-text"
-        if !navMatch {
-            navCandidates := SummarizeOkwwOcrBlocks(
-                navResult, Round(320 * scale), 30)
-            ; MyTUF 的 1080p 實機畫面會把左側導覽收合成只有圖示，OCR 不可能
-            ; 讀到文字。碼表圖示仍固定在第二個功能列（客戶區約 25,112）。
-            navX := Round(25 * scale)
-            navY := Round(112 * scale)
-            navSource := "collapsed-sidebar-stopwatch"
-            if (navX <= 0 || navX >= clientW || navY <= 0 || navY >= clientH) {
-                WriteLog("OKWW 自動戰鬥檢查失敗：左側文字未命中且圖示備援座標無效"
-                    " | client=" clientW "x" clientH " dpi=" dpi
-                    " | 左側候選=" navCandidates, "ERROR")
-                return false
-            }
-            WriteLog("OKWW 左側導覽為收合圖示模式；改點碼表圖示進入實時觸發"
-                " | nav=" navX "," navY " | 左側候選=" navCandidates, "WARN")
-        } else {
-            if (navMatch.matchType = "bounded_fuzzy") {
-                WriteLog("OKWW 左側導覽 OCR 受限容錯命中：raw=" navMatch.rawText
-                    " normalized=" navMatch.text
-                    " target=" navMatch.targetText
-                    " distance=" navMatch.distance
-                    " rectRight=" Round(navMatch.rect.right), "WARN")
-            }
-            navX := navMatch.rect.centerX
-            navY := navMatch.rect.centerY
-        }
-
-        toggleX := Round(clientW - 155 * scale)
-
-        WriteLog("OKWW 自動戰鬥檢查：前往實時觸發 | source=" navSource " client="
-            clientW "x" clientH " dpi=" dpi " nav=" navX "," navY
-            " toggleX=" toggleX)
-
-        if !ClickOkwwClientPoint(okwwHwnd, navX, navY) {
-            WriteLog("OKWW 自動戰鬥檢查失敗：無法點擊實時觸發", "ERROR")
-            return false
-        }
-        Sleep 1800
-
-        stateInfo := ReadOkwwAutoBattleOcrState(okwwHwnd, ocr, scale)
-        Sleep 300
-        confirmInfo := ReadOkwwAutoBattleOcrState(okwwHwnd, ocr, scale)
-
-        WriteLog("OKWW 自動戰鬥 OCR 初始判定：" confirmInfo.state
-            " | label=" confirmInfo.labelText " status=" confirmInfo.statusText
-            " rowY=" confirmInfo.rowY)
-
-        if (stateInfo.state != confirmInfo.state) {
-            WriteLog("OKWW 自動戰鬥 OCR 狀態不穩定，停止操作 | first="
-                stateInfo.state " second=" confirmInfo.state, "ERROR")
-            return false
-        }
-
-        if (confirmInfo.state = "enabled") {
-            WriteLog("OKWW 自動戰鬥已啟用，無需切換")
-            return true
-        }
-
-        if (confirmInfo.state != "disabled") {
-            WriteLog("OKWW 自動戰鬥開關無法可靠辨識，未執行切換", "ERROR")
-            return false
-        }
-
-        toggleY := confirmInfo.rowY
-        if (toggleY <= 0 || toggleY >= clientH) {
-            WriteLog("OKWW 自動戰鬥列座標異常，未執行切換 | rowY=" toggleY, "ERROR")
-            return false
-        }
-
-        Loop 2 {
-            WriteLog("OKWW 自動戰鬥目前未啟用，執行第 " A_Index " 次開啟操作")
-            if !ClickOkwwClientPoint(okwwHwnd, toggleX, toggleY) {
-                WriteLog("OKWW 自動戰鬥切換點擊失敗 | attempt=" A_Index, "ERROR")
-                return false
-            }
-            Sleep 1000
-
-            enabledInfo := ReadOkwwAutoBattleOcrState(okwwHwnd, ocr, scale)
-            Sleep 300
-            enabledConfirm := ReadOkwwAutoBattleOcrState(okwwHwnd, ocr, scale)
-
-            WriteLog("OKWW 自動戰鬥切換後 OCR 判定：" enabledConfirm.state
-                " | label=" enabledConfirm.labelText
-                " status=" enabledConfirm.statusText
-                " rowY=" enabledConfirm.rowY)
-
-            if (enabledInfo.state = "enabled" && enabledConfirm.state = "enabled") {
-                WriteLog("OKWW 自動戰鬥已成功開啟")
-                return true
-            }
-
-            if (enabledInfo.state != "disabled" || enabledConfirm.state != "disabled") {
-                WriteLog("OKWW 自動戰鬥切換後狀態不明，為避免重複切換而停止", "ERROR")
-                return false
-            }
-        }
-
-        WriteLog("OKWW 自動戰鬥重試後仍為未啟用", "ERROR")
-        return false
-    } catch as e {
-        WriteLog("OKWW 自動戰鬥檢查失敗：hwnd=" okwwHwnd " | " e.Message, "ERROR")
-        return false
-    }
-}
-
-CaptureOkwwOcr(okwwHwnd, ocr, purpose := "") {
-    tempFile := RuntimeFiles_NewImagePath("okww_state")
-    try {
-        ImagePutFile("ahk_id " okwwHwnd, tempFile)
-        result := ocr.ocr_from_file(tempFile, , true)
-        WriteLog("OKWW OCR 完成" (purpose != "" ? "（" purpose "）" : "")
-            "：blocks=" (IsObject(result) ? result.Length : 0))
-        return result
-    } catch as e {
-        WriteLog("OKWW OCR 失敗" (purpose != "" ? "（" purpose "）" : "")
-            "：" e.Message, "ERROR")
-        return []
-    } finally {
-        if FileExist(tempFile)
-            try FileDelete(tempFile)
-    }
-}
-
-NormalizeOkwwOcrText(text) {
-    clean := StrReplace(text, "`r", "")
-    clean := StrReplace(clean, "`n", "")
-    clean := StrReplace(clean, "`t", "")
-    clean := StrReplace(clean, " ", "")
-    clean := StrReplace(clean, "　", "")
-    ; RapidOCR 可能在同一個詞內混用繁簡字形，先統一成繁體再做嚴格比對。
-    clean := StrReplace(clean, "实", "實")
-    clean := StrReplace(clean, "时", "時")
-    clean := StrReplace(clean, "触", "觸")
-    clean := StrReplace(clean, "发", "發")
-    clean := StrReplace(clean, "动", "動")
-    clean := StrReplace(clean, "战", "戰")
-    clean := StrReplace(clean, "斗", "鬥")
-    clean := StrReplace(clean, "启", "啟")
-    return clean
-}
-
-GetOkwwOcrBlockRect(block) {
-    points := ""
-    if block.HasOwnProp("boxPoint") && IsObject(block.boxPoint) {
-        points := block.boxPoint
-    } else if block.HasOwnProp("box") && IsObject(block.box) {
-        points := block.box
-    }
-
-    if !IsObject(points) || points.Length < 3
-        return 0
-
-    left := 2147483647
-    top := 2147483647
-    right := -2147483648
-    bottom := -2147483648
-
-    for point in points {
-        if IsObject(point) && point.HasOwnProp("x") {
-            px := point.x
-            py := point.y
-        } else if IsObject(point) && point.Length >= 2 {
-            px := point[1]
-            py := point[2]
-        } else {
-            continue
-        }
-
-        left := Min(left, px)
-        top := Min(top, py)
-        right := Max(right, px)
-        bottom := Max(bottom, py)
-    }
-
-    if (right < left || bottom < top)
-        return 0
-
-    return {
-        left: left,
-        top: top,
-        right: right,
-        bottom: bottom,
-        centerX: (left + right) / 2,
-        centerY: (top + bottom) / 2
-    }
-}
-
-FindExactOkwwOcrBlock(result, acceptedTexts) {
-    if !IsObject(result)
-        return 0
-
-    for block in result {
-        clean := NormalizeOkwwOcrText(block.text)
-        for accepted in acceptedTexts {
-            if (clean = accepted) {
-                rect := GetOkwwOcrBlockRect(block)
-                if rect
-                    return {text: clean, rawText: block.text, rect: rect}
-            }
-        }
-    }
-    return 0
-}
-
-CountOkwwSameLengthDifferences(leftText, rightText, stopAfter := 1) {
-    leftLength := StrLen(leftText)
-    if (leftLength != StrLen(rightText))
-        return -1
-
-    differenceCount := 0
-    Loop leftLength {
-        if (SubStr(leftText, A_Index, 1) != SubStr(rightText, A_Index, 1)) {
-            differenceCount += 1
-            if (differenceCount > stopAfter)
-                return differenceCount
-        }
-    }
-    return differenceCount
-}
-
-FindOkwwRealtimeTriggerOcrBlock(result, scale := 1.0) {
-    if !IsObject(result)
-        return 0
-
-    ; 只放寬 OKWW 左側導覽項目，避免影響「自動戰鬥／已啟用」等安全確認。
-    acceptedTexts := ["實時觸發", "即時觸發"]
-    sidebarRight := Round(180 * scale)
-    bestFuzzy := 0
-    bestFuzzyDistance := 2147483647
-    bestFuzzyCenterX := 2147483647
-
-    for block in result {
-        if !block.HasOwnProp("text")
-            continue
-
-        rect := GetOkwwOcrBlockRect(block)
-        if !rect || rect.right > sidebarRight
-            continue
-
-        clean := NormalizeOkwwOcrText(block.text)
-        if (clean = "")
-            continue
-
-        for accepted in acceptedTexts {
-            distance := CountOkwwSameLengthDifferences(clean, accepted, 1)
-            if (distance = 0) {
-                return {
-                    text: clean,
-                    rawText: block.text,
-                    rect: rect,
-                    matchType: "exact",
-                    targetText: accepted,
-                    distance: 0
-                }
-            }
-
-            ; 僅允許等長文字的一個字辨識錯誤，例如「即時網發」。
-            if (distance = 1
-                && (distance < bestFuzzyDistance
-                    || (distance = bestFuzzyDistance && rect.centerX < bestFuzzyCenterX))) {
-                bestFuzzy := {
-                    text: clean,
-                    rawText: block.text,
-                    rect: rect,
-                    matchType: "bounded_fuzzy",
-                    targetText: accepted,
-                    distance: distance
-                }
-                bestFuzzyDistance := distance
-                bestFuzzyCenterX := rect.centerX
-            }
-        }
-    }
-
-    return bestFuzzy
-}
-
-FindOkwwAutoBattleLabelBlock(result, scale := 1.0) {
-    if !IsObject(result)
-        return 0
-
-    ; OKWW v3.5.25 將「自動戰鬥」與說明文字改成同一行，RapidOCR 可能把兩者合成一個 block。
-    ; 僅在主內容區第一列接受完整標題，或接受以完整標題開頭的合併 block，避免全頁 contains 誤判。
-    contentLeft := Round(180 * scale)
-    firstRowTop := Round(40 * scale)
-    firstRowBottom := Round(135 * scale)
-    expectedLabel := "自動戰鬥"
-
-    for block in result {
-        if !block.HasOwnProp("text")
-            continue
-
-        rect := GetOkwwOcrBlockRect(block)
-        if !rect
-            continue
-        if (rect.centerX <= contentLeft
-            || rect.centerY < firstRowTop
-            || rect.centerY > firstRowBottom)
-            continue
-
-        clean := NormalizeOkwwOcrText(block.text)
-        matchType := OKWW_ClassifyAutoBattleLabelText(clean)
-        if (matchType != "") {
-            return {
-                text: expectedLabel,
-                rawText: block.text,
-                normalizedText: clean,
-                rect: rect,
-                matchType: matchType
-            }
-        }
-    }
-
-    return 0
-}
-
-SummarizeOkwwOcrRegion(result, minCenterX := 0, maxCenterX := 0,
-    minCenterY := 0, maxCenterY := 0, maxItems := 30) {
-    if !IsObject(result)
-        return "(無 OCR 結果)"
-
-    summary := ""
-    count := 0
-    for block in result {
-        if !block.HasOwnProp("text")
-            continue
-
-        rect := GetOkwwOcrBlockRect(block)
-        if !rect
-            continue
-        if (minCenterX > 0 && rect.centerX < minCenterX)
-            continue
-        if (maxCenterX > 0 && rect.centerX > maxCenterX)
-            continue
-        if (minCenterY > 0 && rect.centerY < minCenterY)
-            continue
-        if (maxCenterY > 0 && rect.centerY > maxCenterY)
-            continue
-
-        clean := NormalizeOkwwOcrText(block.text)
-        if (clean = "")
-            continue
-
-        count += 1
-        summary .= (summary = "" ? "" : " | ") clean "@" Round(rect.centerX) "," Round(rect.centerY)
-        if (count >= maxItems)
-            break
-    }
-
-    return summary != "" ? summary : "(指定區域無文字候選)"
-}
-
-SummarizeOkwwOcrBlocks(result, maxCenterX := 0, maxItems := 30) {
-    if !IsObject(result)
-        return "(無 OCR 結果)"
-
-    summary := ""
-    count := 0
-    for block in result {
-        clean := NormalizeOkwwOcrText(block.text)
-        if (clean = "")
-            continue
-
-        rect := GetOkwwOcrBlockRect(block)
-        if !rect
-            continue
-        if (maxCenterX > 0 && rect.centerX > maxCenterX)
-            continue
-
-        count += 1
-        summary .= (summary = "" ? "" : " | ") clean "@" Round(rect.centerX) "," Round(rect.centerY)
-        if (count >= maxItems)
-            break
-    }
-
-    return summary != "" ? summary : "(左側無文字候選)"
-}
-
-ReadOkwwAutoBattleOcrState(okwwHwnd, ocr, scale := 1.0) {
-    result := CaptureOkwwOcr(okwwHwnd, ocr, "辨識自動戰鬥狀態")
-    labelMatch := FindOkwwAutoBattleLabelBlock(result, scale)
-    if !labelMatch {
-        firstRowCandidates := SummarizeOkwwOcrRegion(
-            result, Round(180 * scale), 0, Round(40 * scale), Round(135 * scale), 30)
-        WriteLog("OKWW OCR 在主內容第一列找不到「自動戰鬥」標題"
-            "（接受 exact、merged-prefix 或最多 6 字元前綴雜訊） | 區域候選=" firstRowCandidates, "WARN")
-        return {
-            state: "unknown", rowY: 0, labelText: "", statusText: "",
-            reason: "missing_auto_battle_label"
-        }
-    }
-
-    if (labelMatch.matchType = "merged_prefix" || labelMatch.matchType = "leading_noise") {
-        WriteLog("OKWW 自動戰鬥標題以 " labelMatch.matchType " 命中：raw=" labelMatch.rawText
-            " normalized=" labelMatch.normalizedText, "WARN")
-    }
-
-    bestState := "unknown"
-    bestStatusText := ""
-    bestRowY := labelMatch.rect.centerY
-    bestDistance := 2147483647
-    ; v3.5.25 的相鄰列距可能只有約 41px；舊的 55px 容忍會把第二列「未啟用」誤當第一列狀態。
-    maxRowDistance := Round(24 * scale)
-    clientW := 0
-    try WinGetClientPos(, , &clientW, , "ahk_id " okwwHwnd)
-    statusColumnLeft := clientW > 0 ? Round(clientW * 0.68) : labelMatch.rect.centerX
-
-    for block in result {
-        clean := NormalizeOkwwOcrText(block.text)
-        state := ""
-        if (clean = "已启用" || clean = "已啟用") {
-            state := "enabled"
-        } else if (clean = "未启用" || clean = "未啟用") {
-            state := "disabled"
-        } else {
-            continue
-        }
-
-        rect := GetOkwwOcrBlockRect(block)
-        if (!rect
-            || rect.centerX <= labelMatch.rect.centerX
-            || rect.centerX < statusColumnLeft)
-            continue
-
-        distance := Abs(rect.centerY - labelMatch.rect.centerY)
-        if (distance <= maxRowDistance && distance < bestDistance) {
-            bestDistance := distance
-            bestState := state
-            bestStatusText := clean
-            bestRowY := rect.centerY
-        }
-    }
-
-    if (bestState = "unknown") {
-        sameRowCandidates := SummarizeOkwwOcrRegion(
-            result, statusColumnLeft, 0,
-            labelMatch.rect.centerY - maxRowDistance,
-            labelMatch.rect.centerY + maxRowDistance, 30)
-        WriteLog("OKWW OCR 已找到「" labelMatch.text
-            "」，但右側同列找不到精確的「已啟用／未啟用」"
-            " | 同列候選=" sameRowCandidates, "WARN")
-    }
-
-    return {
-        state: bestState,
-        rowY: bestRowY,
-        labelText: labelMatch.text,
-        statusText: bestStatusText,
-        reason: (bestState = "unknown" ? "missing_same_row_status" : "")
-    }
-}
 
 GetWindowRelationToTarget(candidateHwnd, targetHwnd) {
     if !candidateHwnd || !targetHwnd
@@ -3939,21 +2767,6 @@ IsSafeInputWindowRelation(relation, policy := "family") {
     ; 鍵盤可接受同一 owner 視窗群組（例如 Qt/Unreal 的 owned popup）；
     ; 實體座標點擊只接受同一 root，避免點到同 PID 的設定窗或 modal。
     return (policy = "family" && relation = "same_root_owner")
-}
-
-IsSafeOkwwKeyboardForeground(targetHwnd, &relation := "", &foregroundHwnd := 0, &reason := "") {
-    reason := ""
-    relation := GetForegroundRelationToTarget(targetHwnd, &foregroundHwnd)
-    if (relation = "exact" || relation = "same_root")
-        return true
-
-    ; SendEvent 會送給「實際 foreground」，不是指定 HWND。即使 owned window
-    ; 與主窗同 PID 且尺寸很大，也可能是設定頁或 modal；因此 F11 僅接受
-    ; exact／same-root，不能再用同 PID+尺寸推測它是安全的 Qt wrapper。
-    reason := (relation = "same_root_owner")
-        ? "owned_window_active_not_allowed"
-        : "unsafe_relation:" relation
-    return false
 }
 
 MonotonicTickMs() {
@@ -4492,7 +3305,7 @@ TryActivateWindowByVerifiedCaptionClick(hwnd, context := "", &detail := "") {
         WinGetClientPos(&clientX, &clientY, &clientW, &clientH, "ahk_id " hwnd)
         captionHeight := clientY - windowY
         ; 只允許點擊已驗證屬於目標 root 的非客戶區標題列。沒有標題列的
-        ; borderless 視窗不走這個恢復方式，避免誤觸遊戲或 OKWW 功能按鈕。
+        ; borderless 視窗不走這個恢復方式，避免誤觸遊戲功能按鈕。
         if (windowW < 240 || captionHeight < 10 || captionHeight > 120) {
             detail := "no_safe_caption window=" windowW "x" windowH
                 . " clientOrigin=" clientX "," clientY " captionHeight=" captionHeight
@@ -4547,114 +3360,6 @@ TryActivateWindowByVerifiedCaptionClick(hwnd, context := "", &detail := "") {
         if moved {
             try MouseMove(originalX, originalY, 0)
         }
-        CoordMode("Mouse", oldMouseMode)
-    }
-}
-
-TryActivateKnownOkwwByVerifiedHeaderClick(hwnd, context := "", &detail := "") {
-    detail := ""
-    identity := ForegroundBlockerReadWindowIdentity(hwnd)
-    if !identity.exists {
-        detail := "target_missing"
-        return false
-    }
-    for buttonName in ["LButton", "RButton", "MButton"] {
-        if GetKeyState(buttonName, "P") {
-            detail := "physical_mouse_button_down:" buttonName
-            return false
-        }
-    }
-
-    oldMouseMode := A_CoordModeMouse
-    originalX := 0
-    originalY := 0
-    moved := false
-    try {
-        WinGetPos(&windowX, &windowY, &windowW, &windowH, "ahk_id " hwnd)
-        if !ForegroundBlockerCanUseOkwwHeaderFallback(identity.processName,
-            identity.className, identity.title, windowW, windowH) {
-            detail := "target_identity_or_size_not_allowed process=" identity.processName
-                . " class=" identity.className " size=" windowW "x" windowH
-            return false
-        }
-
-        blocker := InspectForegroundBlocker()
-        if (blocker.kind != "windows_notification" || blocker.hwnd = hwnd) {
-            detail := "foreground_not_known_notification hwnd=" blocker.hwnd
-                . " kind=" blocker.kind
-            return false
-        }
-
-        currentPid := DllCall("kernel32\GetCurrentProcessId", "uint")
-        currentSession := GetProcessSessionIdForInputLog(currentPid)
-        targetSession := GetProcessSessionIdForInputLog(identity.pid)
-        if (currentSession < 0 || blocker.sessionId < 0 || targetSession < 0
-            || currentSession != blocker.sessionId || currentSession != targetSession) {
-            detail := "session_mismatch current=" currentSession
-                . " blocker=" blocker.sessionId " target=" targetSession
-            return false
-        }
-
-        ; OKWW 3.6.x 的 Qt 自訂框架把標題列算在 client area，因此幾何
-        ; captionHeight=0。實機 OCR 顯示頂部中央沒有按鈕；只挑 45%/50%/55%
-        ; 三個點，且 WindowFromPoint 必須再次證明命中同一 root。
-        candidateY := Round(windowY + Min(24, Max(14, windowH * 0.03)))
-        selectedX := 0
-        hitSummary := ""
-        for ratio in [0.50, 0.45, 0.55] {
-            candidateX := Round(windowX + windowW * ratio)
-            if IsTargetWindowAtScreenPoint(hwnd, candidateX, candidateY,
-                &hitHwnd, &hitRelation) {
-                selectedX := candidateX
-                break
-            }
-            hitSummary .= (hitSummary != "" ? "," : "")
-                . candidateX ":" hitHwnd "/" hitRelation
-        }
-        if !selectedX {
-            detail := "safe_header_occluded y=" candidateY " hits=" hitSummary
-            return false
-        }
-
-        CoordMode("Mouse", "Screen")
-        MouseGetPos(&originalX, &originalY)
-        MouseMove(selectedX, candidateY, 0)
-        moved := true
-        RawSleep(60)
-        previousCritical := Critical("On")
-        try {
-            if (DllCall("user32\GetForegroundWindow", "ptr") != blocker.hwnd) {
-                detail := "foreground_changed_before_click"
-                return false
-            }
-            verifiedBlocker := InspectForegroundBlocker(blocker.hwnd)
-            verifiedTarget := ForegroundBlockerReadWindowIdentity(hwnd)
-            if (verifiedBlocker.kind != "windows_notification"
-                || !ForegroundBlockerCanUseOkwwHeaderFallback(
-                    verifiedTarget.processName, verifiedTarget.className,
-                    verifiedTarget.title, windowW, windowH)) {
-                detail := "identity_changed_before_click"
-                return false
-            }
-            if !IsTargetWindowAtScreenPoint(hwnd, selectedX, candidateY,
-                &hitHwnd, &hitRelation) {
-                detail := "safe_header_lost_before_click hit=" hitHwnd
-                    . " relation=" hitRelation
-                return false
-            }
-            MouseClick("Left", selectedX, candidateY, 1, 0)
-        } finally {
-            Critical(previousCritical)
-        }
-        detail := "sent screen=" selectedX "," candidateY
-            . " blocker=" blocker.hwnd " target=" hwnd " context=" context
-        return true
-    } catch as e {
-        detail := "okww_header_click_exception:" e.Message
-        return false
-    } finally {
-        if moved
-            try MouseMove(originalX, originalY, 0)
         CoordMode("Mouse", oldMouseMode)
     }
 }
@@ -4753,22 +3458,6 @@ ForceActivateWindowForInput(hwnd, timeoutMs := 3000, context := "", relationPoli
         WriteLog("視窗前景強化成功：mode=VerifiedCaptionClick relation=" relation
             " target=" hwnd " foreground=" foregroundHwnd
             " detail=" captionClickDetail " | context=" context)
-        return true
-    }
-
-    ; Qt 自訂標題列的 captionHeight=0，標準標題列後備無法使用。僅當目前
-    ; foreground 已再次確認為白名單 Windows 通知時，才對已知 OKWW 主窗的
-    ; 空白頂部中央送出一次實體點擊；之後仍須重新驗證前景，不能直接視為成功。
-    okwwHeaderClickDetail := ""
-    okwwHeaderClickUsed := TryActivateKnownOkwwByVerifiedHeaderClick(
-        hwnd, context, &okwwHeaderClickDetail)
-    if (okwwHeaderClickUsed
-        && WaitForTargetForegroundWindow(hwnd,
-            Min(750, Max(0, deadline - MonotonicTickMs())), relationPolicy)) {
-        relation := GetForegroundRelationToTarget(hwnd, &foregroundHwnd)
-        WriteLog("視窗前景強化成功：mode=VerifiedOkwwHeaderClick relation=" relation
-            . " target=" hwnd " foreground=" foregroundHwnd
-            . " detail=" okwwHeaderClickDetail " | context=" context, "WARN")
         return true
     }
 
@@ -4906,7 +3595,6 @@ ForceActivateWindowForInput(hwnd, timeoutMs := 3000, context := "", relationPoli
         " setForeground=" foregroundResult "/" foregroundError
         " switchToThisWindow=" switchAttempted "/" switchError
         " captionClick=" captionClickUsed "/" captionClickDetail
-        " okwwHeaderClick=" okwwHeaderClickUsed "/" okwwHeaderClickDetail
         " notificationRelease=" notificationReleaseStatus "/" notificationReleaseDetail
         " blocker=" LAST_INPUT_ACTIVATION_BLOCKER_KIND
         " altPulse=" altPulseUsed "/" altPulseReason
@@ -5084,437 +3772,14 @@ SendKeyToVerifiedWindow(hwnd, keySpec, expectedPid := 0, context := "") {
     }
 }
 
-ClickOkwwClientPoint(okwwHwnd, clientX, clientY) {
-    if !okwwHwnd || !WinExist("ahk_id " okwwHwnd)
-        return false
-
-    try {
-        if !ForceActivateWindowForInput(okwwHwnd, 1800, "OKWW 座標點擊", "root") {
-            WriteLog("OKWW 座標點擊失敗：送出滑鼠前無法確認目標在前景 | hwnd="
-                okwwHwnd " client=" clientX "," clientY, "WARN")
-            return false
-        }
-
-        winClientX := 0
-        winClientY := 0
-        WinGetClientPos(&winClientX, &winClientY, , , "ahk_id " okwwHwnd)
-        screenX := winClientX + Round(clientX)
-        screenY := winClientY + Round(clientY)
-
-        oldMouseMode := A_CoordModeMouse
-        CoordMode("Mouse", "Screen")
-        try {
-            MouseMove(screenX, screenY, 0)
-            RawSleep(150)
-            previousCritical := Critical("On")
-            try {
-                foregroundRelation := GetForegroundRelationToTarget(okwwHwnd, &foregroundHwnd)
-                if !IsSafeInputWindowRelation(foregroundRelation, "root") {
-                    WriteLog("OKWW 座標點擊已取消：點擊前目標已失去前景"
-                        " | target=" okwwHwnd " foreground=" foregroundHwnd
-                        " relation=" foregroundRelation, "WARN")
-                    return false
-                }
-                if !IsTargetWindowAtScreenPoint(okwwHwnd, screenX, screenY, &hitHwnd, &hitRelation) {
-                    WriteLog("OKWW 座標點擊已取消：座標實際命中其他視窗"
-                        " | target=" okwwHwnd " hit=" hitHwnd " relation=" hitRelation
-                        " screen=" screenX "," screenY, "WARN")
-                    return false
-                }
-                MouseClick("Left", screenX, screenY)
-            } finally {
-                Critical(previousCritical)
-            }
-        } finally {
-            CoordMode("Mouse", oldMouseMode)
-        }
-        return true
-    } catch as e {
-        WriteLog("OKWW 座標點擊失敗：client=" clientX "," clientY
-            " | " e.Message, "WARN")
-        return false
-    }
-}
-
-SendF11ToOkww(okwwHwnd) {
-    global LAST_OKWW_F11_FAILURE_CODE, LAST_OKWW_F11_FAILURE_DETAIL
-    global LAST_INPUT_ACTIVATION_FAILURE_CODE, LAST_INPUT_ACTIVATION_FAILURE_DETAIL
-
-    LAST_OKWW_F11_FAILURE_CODE := ""
-    LAST_OKWW_F11_FAILURE_DETAIL := ""
-    if !GM_BeforeF11() {
-        if GM_IsMaintenanceStopped()
-            ExitApp
-        LAST_OKWW_F11_FAILURE_CODE := "MAINTENANCE_F11_ALREADY_ATTEMPTED"
-        LAST_OKWW_F11_FAILURE_DETAIL := "已保存 F11 意圖；拒絕再送，等待原流程接續確認"
-        return false
-    }
-    if !okwwHwnd || !WinExist("ahk_id " okwwHwnd) {
-        LAST_OKWW_F11_FAILURE_CODE := "OKWW_F11_TARGET_INVALID"
-        LAST_OKWW_F11_FAILURE_DETAIL := "目標視窗已失效；hwnd=" okwwHwnd
-        WriteLog("OKWW F11 發送失敗：目標視窗已失效 | hwnd=" okwwHwnd, "ERROR")
-        return false
-    }
-
-    try {
-        title := WinGetTitle("ahk_id " okwwHwnd)
-        pid := WinGetPID("ahk_id " okwwHwnd)
-        unusableReason := ""
-        if !PrepareOkwwWindowForInput(okwwHwnd, &unusableReason) {
-            procName := ""
-            try procName := StrLower(WinGetProcessName("ahk_id " okwwHwnd))
-            LAST_OKWW_F11_FAILURE_CODE := "OKWW_F11_TARGET_UNUSABLE"
-            LAST_OKWW_F11_FAILURE_DETAIL := "最終視窗不可操作；reason=" unusableReason
-                . "；pid=" pid "；process=" procName "；title=" title
-            WriteLog("OKWW F11 發送前安全檢查失敗：pid=" pid
-                " process=" procName " title=" title " reason=" unusableReason, "ERROR")
-            return false
-        }
-
-        if !ForceActivateWindowForInput(okwwHwnd, 3500, "OKWW F11", "root") {
-            foregroundHwnd := DllCall("user32\GetForegroundWindow", "ptr")
-            LAST_OKWW_F11_FAILURE_CODE := (LAST_INPUT_ACTIVATION_FAILURE_CODE = "INTERACTIVE_DESKTOP_UNAVAILABLE")
-                ? "INTERACTIVE_DESKTOP_UNAVAILABLE" : "OKWW_F11_FOREGROUND_FAILED"
-            LAST_OKWW_F11_FAILURE_DETAIL := "無法確認 OKWW 最終主視窗位於前景"
-                . (LAST_INPUT_ACTIVATION_FAILURE_DETAIL != ""
-                    ? "；" LAST_INPUT_ACTIVATION_FAILURE_DETAIL : "")
-                . "；target=" okwwHwnd "；foreground=" foregroundHwnd
-            WriteLog("OKWW F11 發送失敗：無法確認最終主視窗位於前景；不再以 ControlSend 誤報成功"
-                " | target=" okwwHwnd " foreground=" foregroundHwnd
-                " pid=" pid " title=" title, "ERROR")
-            return false
-        }
-
-        RawSleep(300)
-        ; SendEvent 僅允許真正主根視窗在前景；任何 owned popup／modal 都不可接收 F11。
-        if !IsSafeOkwwKeyboardForeground(okwwHwnd, &preRelation, &preForeground,
-            &preSafetyReason) {
-            WriteLog("OKWW F11 主根前景在等待後未通過最終安全條件，重新啟用真正主視窗"
-                " | target=" okwwHwnd " foreground=" preForeground
-                " relation=" preRelation " reason=" preSafetyReason, "WARN")
-            if !ForceActivateWindowForInput(okwwHwnd, 1800, "OKWW F11 嚴格主視窗重試", "root") {
-                LAST_OKWW_F11_FAILURE_CODE := (LAST_INPUT_ACTIVATION_FAILURE_CODE
-                    = "INTERACTIVE_DESKTOP_UNAVAILABLE")
-                    ? "INTERACTIVE_DESKTOP_UNAVAILABLE" : "OKWW_F11_FOREGROUND_LOST"
-                LAST_OKWW_F11_FAILURE_DETAIL := "主根前景不安全且嚴格主視窗重試失敗"
-                    . "；relation=" preRelation "；reason=" preSafetyReason
-                    . (LAST_INPUT_ACTIVATION_FAILURE_DETAIL != ""
-                        ? "；" LAST_INPUT_ACTIVATION_FAILURE_DETAIL : "")
-                WriteLog("OKWW F11 發送失敗：嚴格主視窗前景重試仍失敗 | "
-                    . LAST_OKWW_F11_FAILURE_DETAIL, "ERROR")
-                return false
-            }
-            RawSleep(150)
-        }
-
-        keyDown := false
-        previousCritical := Critical("On")
-        try {
-            ; 視窗代號可能在等待期間被 OKWW 更新程序重建；送鍵前於同一個
-            ; Critical 區段重驗身分、PID 與真正 foreground，避免 F11 落到別的程式。
-            finalDesktopState := GetInteractiveDesktopState()
-            if !finalDesktopState.ok {
-                LAST_OKWW_F11_FAILURE_CODE := "INTERACTIVE_DESKTOP_UNAVAILABLE"
-                LAST_OKWW_F11_FAILURE_DETAIL := "送鍵前互動桌面已失效；reason="
-                    . finalDesktopState.reason "；currentDesktop=" finalDesktopState.currentDesktop
-                    . "；inputDesktop=" finalDesktopState.inputDesktop
-                    . "；wtsState=" finalDesktopState.wtsState
-                WriteLog("OKWW F11 發送失敗：送鍵前互動桌面已失效 | "
-                    . LAST_OKWW_F11_FAILURE_DETAIL, "ERROR")
-                return false
-            }
-
-            ; 不論來源是 manager handoff 或 snapshot fallback，真正送 F11 的當下
-            ; 全系統只能有一個健康 final，且必須就是本次選定的 hwnd。
-            finalCandidateCount := CountUsableOkwwFinalWindows(&finalSelectedIncluded,
-                okwwHwnd)
-            if (finalCandidateCount > 1) {
-                LAST_OKWW_F11_FAILURE_CODE := "OKWW_FINAL_WINDOW_AMBIGUOUS"
-                LAST_OKWW_F11_FAILURE_DETAIL := "送鍵前同時存在多個健康 OKWW final"
-                    . "；candidates=" finalCandidateCount "；target=" okwwHwnd
-                WriteLog("OKWW F11 發送失敗：送鍵當下存在多個健康 final；拒絕選擇"
-                    " | candidates=" finalCandidateCount " target=" okwwHwnd, "ERROR")
-                return false
-            }
-            if !finalSelectedIncluded {
-                LAST_OKWW_F11_FAILURE_CODE := "OKWW_F11_TARGET_CHANGED"
-                LAST_OKWW_F11_FAILURE_DETAIL := "送鍵前選定視窗已不在唯一健康 final 集合"
-                    . "；candidates=" finalCandidateCount "；target=" okwwHwnd
-                return false
-            }
-
-            finalReason := ""
-            currentPid := 0
-            try currentPid := WinGetPID("ahk_id " okwwHwnd)
-            if (currentPid != pid || !IsUsableOkwwFinalWindow(okwwHwnd, &finalReason, false, true)) {
-                LAST_OKWW_F11_FAILURE_CODE := "OKWW_F11_TARGET_CHANGED"
-                LAST_OKWW_F11_FAILURE_DETAIL := "送鍵前目標身分已改變；originalPid=" pid
-                    . "；currentPid=" currentPid "；reason=" finalReason
-                WriteLog("OKWW F11 發送失敗：送鍵前目標身分已改變 | hwnd=" okwwHwnd
-                    " originalPid=" pid " currentPid=" currentPid " reason=" finalReason, "ERROR")
-                return false
-            }
-
-            if !IsSafeOkwwKeyboardForeground(okwwHwnd, &foregroundRelation, &foregroundHwnd,
-                &foregroundSafetyReason) {
-                LAST_OKWW_F11_FAILURE_CODE := "OKWW_F11_FOREGROUND_LOST"
-                LAST_OKWW_F11_FAILURE_DETAIL := "送鍵前目標失去安全前景關係；relation="
-                    . foregroundRelation "；reason=" foregroundSafetyReason
-                    . "；target=" okwwHwnd "；foreground=" foregroundHwnd
-                WriteLog("OKWW F11 發送失敗：送鍵前目標又失去前景 | hwnd=" okwwHwnd
-                    " foreground=" foregroundHwnd " relation=" foregroundRelation
-                    " reason=" foregroundSafetyReason, "ERROR")
-                return false
-            }
-
-            ; 只送一次明確的按下／放開。ControlSend 對 Qt/pythonw 視窗可能完全無效，
-            ; 舊版卻無條件回傳成功，正是 MyTUF 反覆卡在登入頁仍宣告 F11 成功的原因。
-            if !GM_MarkF11Attempt(okwwHwnd) {
-                LAST_OKWW_F11_FAILURE_CODE := GM_WasF11GateBlocked() ? "MAINTENANCE_GATE_CHANGED" : "MAINTENANCE_JOURNAL_WRITE_FAILED"
-                LAST_OKWW_F11_FAILURE_DETAIL := "最新公告／時間／排程尚未放行，或無法保存 F11 意圖；未送出按鍵"
-                return false
-            }
-            SendEvent("{F11 down}")
-            keyDown := true
-            RawSleep(60)
-            SendEvent("{F11 up}")
-            keyDown := false
-        } finally {
-            if keyDown
-                try SendEvent("{F11 up}")
-            Critical(previousCritical)
-        }
-        WriteLog("已在驗證過的 OKWW 前景以模擬鍵盤嘗試送出一次 F11；不宣告登入成功，實際效果交由後續主畫面驗證"
-            " | hwnd=" okwwHwnd " foreground=" foregroundHwnd
-            " relation=" foregroundRelation " pid=" pid " title=" title)
-        return true
-    } catch as e {
-        LAST_OKWW_F11_FAILURE_CODE := "OKWW_F11_EXCEPTION"
-        LAST_OKWW_F11_FAILURE_DETAIL := e.Message
-        WriteLog("OKWW F11 發送失敗：hwnd=" okwwHwnd " | " e.Message, "ERROR")
-        return false
-    }
-}
-
-PrepareOkwwTopmostOperation(okwwHwnd) {
-    ctx := Map()
-    ctx["okww"] := okwwHwnd
-    ctx["wuthering"] := 0
-    ctx["lrmc"] := 0
-
-    try {
-        wuthHwnd := GetWutheringGameHwnd()
-        if (wuthHwnd) {
-            ctx["wuthering"] := wuthHwnd
-            try WinSetAlwaysOnTop(0, "ahk_id " wuthHwnd)
-        }
-    }
-
-    try {
-        target := ResolveLrmcTargetWindow()
-        if (target.hwnd) {
-            ctx["lrmc"] := target.hwnd
-            try WinSetAlwaysOnTop(0, "ahk_id " target.hwnd)
-        }
-    }
-
-    try {
-        WinSetAlwaysOnTop(1, "ahk_id " okwwHwnd)
-        WriteLog("OKWW F11 前：已設置 OKWW 置頂，並暫時取消鳴潮/LRMCAI 置頂；"
-            "前景驗證由接續的 OCR／F11 操作各自執行")
-    } catch as e {
-        WriteLog("OKWW 置頂準備失敗: " e.Message, "WARN")
-    }
-
-    return ctx
-}
-
-RestoreTopmostAfterOkwwOperation(ctx) {
-    try {
-        okwwHwnd := ctx.Has("okww") ? ctx["okww"] : 0
-        if (okwwHwnd)
-            try WinSetAlwaysOnTop(0, "ahk_id " okwwHwnd)
-    }
-
-    try {
-        wuthHwnd := ctx.Has("wuthering") ? ctx["wuthering"] : 0
-        if (wuthHwnd && WinExist("ahk_id " wuthHwnd)) {
-            try WinSetAlwaysOnTop(0, "ahk_id " wuthHwnd)
-            WriteLog("OKWW 操作完成：不恢復鳴潮持續置頂")
-        }
-    }
-}
-
-; F11 後 OKWW 的 pythonw 視窗可能延遲再次顯示；用非侵入式計時器補做掃描，絕不啟用視窗。
-ScheduleOkwwMinimizeSweeps(context := "") {
-    global __OKWW_MINIMIZE_SWEEP_REMAINING, __OKWW_MINIMIZE_SWEEP_CONTEXT
-    SetTimer(DelayedOkwwMinimizeSweep, 0)
-    __OKWW_MINIMIZE_SWEEP_REMAINING := 3
-    __OKWW_MINIMIZE_SWEEP_CONTEXT := context
-    MinimizeOKWWWindows(context "｜立即")
-    SetTimer(DelayedOkwwMinimizeSweep, -3000)
-}
-
-DelayedOkwwMinimizeSweep() {
-    global __OKWW_MINIMIZE_SWEEP_REMAINING, __OKWW_MINIMIZE_SWEEP_CONTEXT
-    global __WAITING_FOR_INTERACTIVE_DESKTOP
-    if __WAITING_FOR_INTERACTIVE_DESKTOP
-        return
-    if (__OKWW_MINIMIZE_SWEEP_REMAINING <= 0)
-        return
-
-    sweepIndex := 4 - __OKWW_MINIMIZE_SWEEP_REMAINING
-    MinimizeOKWWWindows(__OKWW_MINIMIZE_SWEEP_CONTEXT "｜延遲掃描" sweepIndex)
-    __OKWW_MINIMIZE_SWEEP_REMAINING -= 1
-    if (__OKWW_MINIMIZE_SWEEP_REMAINING > 0)
-        SetTimer(DelayedOkwwMinimizeSweep, -4000)
-}
-
-; ★ 最小化 OKWW 視窗（只按進程＋精確標題鎖定，不會碰其他 Python）
-MinimizeOKWWWindows(context := "") {
-    WriteLog("開始尋找並最小化 OKWW 視窗 | context=" context)
-    foundCount := 0
-    currentPID := DllCall("GetCurrentProcessId")
-    
-    ; 尋找所有可能的 OKWW 視窗
-    for hwnd in WinGetList() {
-        try {
-            title := WinGetTitle(hwnd)
-            processName := WinGetProcessName(hwnd)
-            pid := WinGetPID(hwnd)
-            wclass := ""
-            try wclass := StrLower(WinGetClass(hwnd))
-            titleLower := StrLower(title)
-            processLower := StrLower(processName)
-
-            ; 排除自身腳本與 Tooltip 視窗，避免誤把 step tooltip 當作 OKWW 視窗。
-            if (pid = currentPID || wclass = "tooltips_class32")
-                continue
-            
-            ; 必須同時符合 OKWW 宿主進程與標題；不可只因標題含 OKWW 就動到其他程式。
-            isOKWWWindow := (processLower = "ok-ww.exe"
-                    && (titleLower = "ok-ww" || InStr(titleLower, "ok-ww-siw")))
-                || (processLower = "pythonw.exe"
-                    && RegExMatch(title, "i)^OK-WW\s+v[\d.]+\s+Global(?:\s*-\s*OK-WW)?\s*$"))
-            
-            if (isOKWWWindow) {
-                try {
-                    WinMinimize(hwnd)
-                    foundCount++
-                    WriteLog("已最小化 OKWW 視窗: " title " (進程: " processName ")")
-                } catch as e {
-                    WriteLog("最小化視窗失敗: " title " - " e.Message, "WARN")
-                }
-            }
-        } catch as e {
-            ; 忽略無法存取的視窗
-        }
-    }
-    
-    if (foundCount > 0) {
-        WriteLog("成功最小化 " foundCount " 個 OKWW 視窗")
-    } else {
-        WriteLog("本次未找到可最小化的 OKWW 視窗 | context=" context)
-    }
-    return foundCount
-}
-
-; 僅識別由 OKWW 使用的 Python 進程，避免誤殺其他 python.exe/pythonw.exe。
-IsOkwwPythonProcess(pid, commandLine := "", record := 0) {
-    if (pid <= 0)
-        return false
-
-    expected := ResolveManagedTargetExePath("ok-ww.exe")
-    if expected = ""
-        return false
-    SplitPath(expected,,&expectedDir)
-    if !IsObject(record)
-        record := ReadManagedProcessRecord(pid)
-    if !IsObject(record) || InStr(StrLower(record.path),StrLower(expectedDir "\")) != 1
-        return false
-
-    cmdLower := StrLower(commandLine)
-    if (InStr(cmdLower, "ok-ww") || InStr(cmdLower, "okww"))
-        return true
-
-    try {
-        for hwnd in WinGetList("ahk_pid " pid) {
-            titleLower := StrLower(WinGetTitle("ahk_id " hwnd))
-            if (InStr(titleLower, "ok-ww") || InStr(titleLower, "okww"))
-                return true
-        }
-    } catch {
-        ; 無法讀取該 PID 的視窗時視為非 OKWW；不可因此誤殺其他 Python。
-    }
-
-    return false
-}
-
-; 舊局部重啟輔助函式僅保留供既有診斷相容；目前主流程不再呼叫。
-CloseOkwwPythonProcesses() {
-    closedCount := 0
-    try {
-        wmi := ComObjGet("winmgmts:")
-        query := "Select ProcessId, Name, CommandLine, ExecutablePath, CreationDate from Win32_Process where Name='pythonw.exe' or Name='python.exe'"
-        for proc in wmi.ExecQuery(query) {
-            pid := proc.ProcessId + 0
-            cmdLine := ""
-            try cmdLine := proc.CommandLine
-            record := ReadManagedProcessRecord(pid,String(proc.CreationDate))
-            if !IsObject(record) || !IsOkwwPythonProcess(pid, cmdLine, record)
-                continue
-
-            WriteLog("關閉 OKWW Python 進程：PID=" pid " Name=" proc.Name)
-            if IsObject(record) && CloseManagedProcessRecord(record, "OKWW Python")
-                closedCount += 1
-        }
-    } catch as e {
-        WriteLog("掃描 OKWW Python 進程失敗：" e.Message, "WARN")
-    }
-    return closedCount
-}
-
-
-CloseOkwwManagerScriptsOnly() {
-    closedCount := 0
-    for item in EnumerateAuxManagedAhkProcesses() {
-        if (item.name != "自動開啟OKWW.ahk")
-            continue
-        if CloseManagedProcessRecord(item, "自動開啟OKWW.ahk")
-            closedCount += 1
-    }
-    return closedCount
-}
-
-CloseOkwwLauncherProcessesOnly() {
-    return CloseExactProcessForSelfHealing("ok-ww.exe", "OKWW")
-}
-
-RestartOnlyOkwwForAutoBattleRetry() {
-    managerClosed := CloseOkwwManagerScriptsOnly()
-    launcherClosed := CloseOkwwLauncherProcessesOnly()
-    pythonClosed := CloseOkwwPythonProcesses()
-    Sleep 1200
-
-    remaining := GetOkwwRuntimeSnapshotState()
-    summary := "manager_ahk_closed=" managerClosed
-        . " launcher_closed=" launcherClosed
-        . " okww_python_closed=" pythonClosed
-        . " remaining=" remaining
-    WriteStepResult("OKWW局部復原", true, summary)
-    return summary
-}
-
 ; ★ 啟動前檢測：關閉所有目標程式
 CheckAndCloseExistingProcesses() {
     WriteStep("清場流程", "入口：核對完整路徑與程序身分")
     closed := 0
-    for target in [{name:"ok-ww.exe",display:"OKWW"},
-        {name:"Client-Win64-Shipping.exe",display:"鳴潮遊戲"},
+    for target in [{name:"Client-Win64-Shipping.exe",display:"鳴潮遊戲"},
         {name:"LRMCAI.exe",display:"LRMCAI"}]
         closed += CloseExactProcessForSelfHealing(target.name,target.display)
-    closed += CloseOkwwPythonProcesses()
-    closed += CloseManagedAhkForSelfHealing("自動開啟OKWW\.ahk|開啟LRMC\.ahk")
+    closed += CloseManagedAhkForSelfHealing("開啟LRMC\.ahk")
     WriteLog("啟動前精確清理結束；已確認退出=" closed "；身分不符或無法確認者已保留")
     WriteStepResult("清場流程", true, "精確掃描結束；已關閉=" closed)
 }
@@ -5699,8 +3964,6 @@ CrashWatcherTick() {
         else
             WriteLog("UE4 崩潰視窗仍存在，但已記錄事件指紋，不會跨重啟重複觸發；事件指紋=" incidentSignature, "WARN")
 
-        ; 關閉 OKWW 程式，因為遊戲崩潰重啟時 OKWW 也需要重新啟動
-        CloseExactProcessForSelfHealing("ok-ww.exe", "OKWW")
         Sleep 2000
 
         ; 統一走 RequestRestart：
@@ -5748,12 +4011,13 @@ DetectWutheringAndExit(&loginDetected := false) {
     positionCompleted := false
     accountLoginIo := 0
 
-    ; ⏱️ 至少等待 30 秒讓遊戲完全啟動（登入畫面一般需要 25-35 秒）
+    ; 登入頁仍保留啟動等待；已在主畫面則直接使用同一套穩定模板判定。
+    nextReadyCheck := 0
     earlyExitDeadline := MonotonicTickMs() + 30000
-    
+
     deadline := MonotonicTickMs() + 1800000   ; 1800 秒（30 分鐘）
     kwBtn     := "退出"
-    
+
     ; 優化：登入畫面檢測需要多個指標同時出現（降低誤判）
     ; 登入按鈕相關詞彙（包括「點擊連接」）
     loginBtnKeywords := [ "點擊開始", "点击开始", "點選開始", "点选开始", "開始遊戲", "开始游戏", "點擊連接", "点击连接", "點選連接", "点选连接" ]
@@ -5811,7 +4075,7 @@ DetectWutheringAndExit(&loginDetected := false) {
         }
 
         ; 同一個主視窗連續命中兩次才定位，避開 Unreal 啟動期間的臨時／重建視窗。
-        ; 定位是後續登入輔助、OCR 與 OKWW 的硬性前置條件；驗證成功前不得繼續。
+        ; 定位是後續登入輔助、OCR 的硬性前置條件；驗證成功前不得繼續。
         if !positionCompleted {
             nowPositionTick := MonotonicTickMs()
             if (positionStableHits < 2) {
@@ -5851,7 +4115,13 @@ DetectWutheringAndExit(&loginDetected := false) {
         if GM_GameMaintenanceProbe(hwnd,true)
             return "maintenance"
 
-        ; 帳號登入由下方 OCR 確認後實體點擊；不再只依賴舊登入圖片。
+        if MonotonicTickMs() >= nextReadyCheck {
+            if WaitEscMenuOCR(hwnd,2)
+                return "ready"
+            if GM_GAME_MAINTENANCE_HIT
+                return "maintenance"
+            nextReadyCheck := MonotonicTickMs()+10000
+        }
 
         ; 首先用模板檢測叉叉按鈕（不涉及 OCR，更快速）
         closeIconPath := A_ScriptDir "\0510.png"
@@ -5876,7 +4146,7 @@ DetectWutheringAndExit(&loginDetected := false) {
             ImagePutFile({Buffer:loginFrame}, tempFile)
             ocr := RapidOcr()
             res := ocr.ocr_from_file(tempFile, , true)
-            
+
             ; 立即清理臨時檔案，釋放磁碟空間
             if FileExist(tempFile)
                 FileDelete(tempFile)
@@ -5902,12 +4172,12 @@ DetectWutheringAndExit(&loginDetected := false) {
             for block in res {
                 clean := StrReplace(StrReplace(block.text, "`r", ""), "`n", "")
                 clean := StrReplace(clean, " ", "")
-                
-                
+
+
                 ; 檢測更新相關文字
                 if GH_IsCompletionText(clean)
                     foundUpdate := true
-                
+
                 ; 檢測登入按鈕相關文字
                 for _, btnKw in loginBtnKeywords {
                     if InStr(clean, btnKw) {
@@ -5916,7 +4186,7 @@ DetectWutheringAndExit(&loginDetected := false) {
                         break
                     }
                 }
-                
+
                 ; 檢測登入UI相關文字
                 for _, uiKw in loginUIKeywords {
                     if InStr(clean, uiKw) {
@@ -5932,9 +4202,9 @@ DetectWutheringAndExit(&loginDetected := false) {
                     x2 := block.boxPoint[3].x, y2 := block.boxPoint[3].y
                     btnCenter := [ Round((x1 + x2) / 2), Round((y1 + y2) / 2) ]
                 }
-                
+
                 ; 檢測確認按鈕（確認、确认、確定、确定）
-                if (InStr(clean, "確認") || InStr(clean, "确认") || InStr(clean, "確定") || InStr(clean, "确定")) && 
+                if (InStr(clean, "確認") || InStr(clean, "确认") || InStr(clean, "確定") || InStr(clean, "确定")) &&
                    block.HasOwnProp("boxPoint") && block.boxPoint.Length >= 3 {
                     x1 := block.boxPoint[1].x, y1 := block.boxPoint[1].y
                     x2 := block.boxPoint[3].x, y2 := block.boxPoint[3].y
@@ -5954,8 +4224,8 @@ DetectWutheringAndExit(&loginDetected := false) {
             Sleep(1000)
             continue
         }
-        
-        
+
+
         ; ✅ 優化：檢測到登入按鈕相關文字，且超過最小等待時間（30秒）才判定為登入畫面
         if (foundLoginBtn && MonotonicTickMs() >= earlyExitDeadline) {
             loginDetected := true
@@ -5966,7 +4236,7 @@ DetectWutheringAndExit(&loginDetected := false) {
             WriteStepResult("鳴潮檢測", true, "login(btn)")
             return "login"
         }
-        
+
         ; 如果只find到登入UI但沒找到按鈕，也要等待足夠時間再判定
         if (foundLoginUI && MonotonicTickMs() >= earlyExitDeadline + 10000) {
             loginDetected := true
@@ -5992,7 +4262,24 @@ WutheringUpdateProcessAlive(handle) {
 }
 
 ; B) 去抖動主畫面模板比對（背景 client 截圖的右下 ROI）
-WaitEscMenuOCR(hwnd, timeoutSec := 120) {
+; 一般啟動仍走軟暫停時鐘；遠端恢復只屬於當次 RUN，不能被 PAUSE 卡住直到下一次 RUN。
+GameReadyGenerationValid(nonce) => nonce < 0 || IsRemoteHookGenerationCurrent("RUN",nonce)
+GameReadyInterval(ms,nonce) {
+    if nonce < 0 {
+        Sleep ms
+        return
+    }
+    ; 使用不凍結的時鐘和短段等待，最多每 100 毫秒檢查一次命令是否被取代。
+    endTick := MonotonicTickMs()+ms
+    while GameReadyGenerationValid(nonce) {
+        remaining := endTick-MonotonicTickMs()
+        if remaining <= 0
+            break
+        RawSleep(Min(100,remaining))
+    }
+}
+
+WaitEscMenuOCR(hwnd, timeoutSec := 120, generationNonce := -1) {
     WriteStep("主畫面模板驗證", "入口 timeout=" timeoutSec "s")
 
     if !hwnd {
@@ -6036,6 +4323,8 @@ WaitEscMenuOCR(hwnd, timeoutSec := 120) {
     sampleCount := 0
     bestVar := 0
     while (PauseAwareTickMs() < deadline) {
+        if !GameReadyGenerationValid(generationNonce)
+            return false
         sampleCount += 1
         if GM_GameMaintenanceProbe(hwnd)
             return false
@@ -6046,7 +4335,7 @@ WaitEscMenuOCR(hwnd, timeoutSec := 120) {
                 hwnd := newHwnd
                 WriteLog("模板驗證期間遊戲視窗句柄已更新: hwnd=" hwnd, "WARN")
             } else {
-                Sleep checkIntervalMs
+                GameReadyInterval(checkIntervalMs,generationNonce)
                 continue
             }
         }
@@ -6063,7 +4352,7 @@ WaitEscMenuOCR(hwnd, timeoutSec := 120) {
             stableHwnd := 0
             stablePid := 0
             stableClass := ""
-            Sleep checkIntervalMs
+            GameReadyInterval(checkIntervalMs,generationNonce)
             continue
         }
 
@@ -6087,7 +4376,7 @@ WaitEscMenuOCR(hwnd, timeoutSec := 120) {
             ; 擷取失敗代表樣本序列中斷，不能讓前一次命中跨過失敗樣本累積。
             stable := 0
             bestVar := 0
-            Sleep checkIntervalMs
+            GameReadyInterval(checkIntervalMs,generationNonce)
             continue
         }
 
@@ -6117,7 +4406,7 @@ WaitEscMenuOCR(hwnd, timeoutSec := 120) {
         if (cropW <= 0 || cropH <= 0 || cropX < 0 || cropY < 0) {
             stable := 0
             bestVar := 0
-            Sleep checkIntervalMs
+            GameReadyInterval(checkIntervalMs,generationNonce)
             continue
         }
 
@@ -6152,7 +4441,7 @@ WaitEscMenuOCR(hwnd, timeoutSec := 120) {
             stableHwnd := 0
             stablePid := 0
             stableClass := ""
-            Sleep checkIntervalMs
+            GameReadyInterval(checkIntervalMs,generationNonce)
             continue
         }
 
@@ -6163,7 +4452,7 @@ WaitEscMenuOCR(hwnd, timeoutSec := 120) {
                 WriteStepResult("主畫面模板驗證", true, "樣本=" sampleCount " var=" matchedVar
                     " mode=" searchMode " capture=" captureW "x" captureH
                     " hwnd=" stableHwnd " pid=" stablePid " class=" stableClass)
-                return true
+                return GameReadyGenerationValid(generationNonce)
             }
         } else {
             stable := 0
@@ -6177,7 +4466,7 @@ WaitEscMenuOCR(hwnd, timeoutSec := 120) {
             lastProgressLog := PauseAwareTickMs()
         }
 
-        Sleep checkIntervalMs
+        GameReadyInterval(checkIntervalMs,generationNonce)
     }
 
     WriteLog("模板驗證超時: 樣本=" sampleCount " 未達連續命中 " stableNeeded, "WARN")
@@ -6185,606 +4474,97 @@ WaitEscMenuOCR(hwnd, timeoutSec := 120) {
     return false
 }
 
-CreateOkwwManagerHandoffRequest(timeoutSec := 92) {
-    CleanupStaleOkwwManagerHandoffFiles()
-    nonce := FormatTime(, "yyyyMMddHHmmss") "_"
-        . DllCall("kernel32\GetCurrentProcessId", "uint") "_"
-        . DllCall("kernel32\GetTickCount64", "uint64") "_" Random(100000, 999999)
-    reportPath := RuntimeFiles_EnsureDir("暫存") "\okww_handoff_" nonce ".ini"
-    deadlineTick := DllCall("kernel32\GetTickCount64", "uint64")
-        + Max(1, Integer(timeoutSec)) * 1000
-    try FileDelete(reportPath)
-    cancelPath := reportPath ".cancel"
-    try FileDelete(cancelPath)
-    return {
-        nonce: nonce,
-        path: reportPath,
-        cancelPath: cancelPath,
-        mutexName: "Local\WutheringAuto_OKWW_Handoff_" nonce,
-        deadlineTick: deadlineTick
-    }
-}
-
-CleanupStaleOkwwManagerHandoffFiles() {
-    tempDir := RuntimeFiles_EnsureDir("暫存")
-    nowTick := MonotonicTickMs()
-    cutoff := DateAdd(A_Now, -30, "Minutes")
-    Loop Files, tempDir "\okww_handoff_*.ini.cancel", "F" {
-        ; GetTickCount64 absolute 值跨 Windows 重啟不可比較；30 分鐘 wall-clock
-        ; 上限確保舊 boot 留下的 tombstone 最終也能被回收。
-        expired := A_LoopFileTimeModified < cutoff
-        try expired := expired
-            || Integer(Trim(FileRead(A_LoopFileFullPath, "UTF-8"))) <= nowTick
-        if expired
-            try FileDelete(A_LoopFileFullPath)
-    }
-    for pattern in ["okww_handoff_*.ini", "okww_handoff_*.ini.tmp.*"] {
-        Loop Files, tempDir "\" pattern, "F" {
-            if (A_LoopFileTimeModified < cutoff)
-                try FileDelete(A_LoopFileFullPath)
-        }
-    }
-}
-
-CleanupOkwwManagerHandoffRequest(request, managerPid := 0) {
-    if !IsObject(request) || !request.HasOwnProp("path")
-        return
-
-    lockHandle := DllCall("kernel32\CreateMutexW", "ptr", 0, "int", false,
-        "str", request.mutexName, "ptr")
-    lockOwned := false
-    if lockHandle {
-        waitResult := DllCall("kernel32\WaitForSingleObject", "ptr", lockHandle,
-            "uint", 5000, "uint")
-        lockOwned := (waitResult = 0 || waitResult = 0x80)
-    }
-    if !lockOwned {
-        WriteLog("OKWW handoff cleanup 無法取得 per-nonce mutex；交由 stale 清理"
-            " | nonce=" request.nonce, "ERROR")
-        if lockHandle
-            DllCall("kernel32\CloseHandle", "ptr", lockHandle)
-        return
-    }
-
-    try {
-        try FileDelete(request.cancelPath)
-        try FileAppend(request.deadlineTick, request.cancelPath, "UTF-8-RAW")
-        catch as e {
-            WriteLog("OKWW handoff cleanup 無法建立 cancel tombstone；保留現場避免晚寫競態"
-                " | nonce=" request.nonce " error=" e.Message, "ERROR")
-            return
-        }
-        try FileDelete(request.path)
+; 只在遊戲本來就在前景時辨識連接；送出後只觀察主畫面，不再做任何補點。
+WaitGameReadyAfterConnect(hwnd, loadingGraceSec := 150, generationNonce := -1) {
+    global GM_GAME_MAINTENANCE_HIT, GM_CONTROLLER, __SOFT_PAUSE_TOTAL_MS
+    schedule := GMHost_ScheduleKey(GM_CONTROLLER)
+    deadline := PauseAwareTickMs()+70000
+    io := 0
+    while PauseAwareTickMs() < deadline {
+        if generationNonce >= 0 && !IsRemoteHookGenerationCurrent("RUN",generationNonce)
+            return {ok:false,phase:"superseded"}
+        ready := WaitEscMenuOCR(hwnd,2,generationNonce)
+        if !GameReadyGenerationValid(generationNonce)
+            return {ok:false,phase:"superseded"}
+        if ready
+            return {ok:true,phase:"initial_ready"}
+        if GM_GAME_MAINTENANCE_HIT
+            return {ok:false,phase:"maintenance"}
+        if !hwnd || GetWutheringGameHwnd() != hwnd
+            break
+        if !IsLoginScreenByOcr(hwnd)
+            continue
         try {
-            Loop Files, request.path ".tmp.*", "F"
-                try FileDelete(A_LoopFileFullPath)
-        }
-    } finally {
-        try DllCall("kernel32\ReleaseMutex", "ptr", lockHandle, "int")
-        try DllCall("kernel32\CloseHandle", "ptr", lockHandle, "int")
-    }
-
-    ; 自動提權會以新 PID 繼續 manager；不可用最初 Run 回傳的 PID 判斷已安全退出。
-    ; cancel tombstone 一律保留到 absolute deadline 之後，阻止任何晚到/換 PID 寫回。
-    delayMs := Max(1000, request.deadlineTick - MonotonicTickMs() + 1000)
-    SetTimer(() => DeleteOkwwHandoffCancelAfterDeadline(request.cancelPath,
-        request.deadlineTick), -delayMs)
-}
-
-DeleteOkwwHandoffCancelAfterDeadline(cancelPath, deadlineTick) {
-    if (MonotonicTickMs() <= deadlineTick) {
-        SetTimer(() => DeleteOkwwHandoffCancelAfterDeadline(cancelPath, deadlineTick), -1000)
-        return
-    }
-    try FileDelete(cancelPath)
-}
-
-CountUsableOkwwFinalWindows(&selectedIncluded := false, selectedHwnd := 0) {
-    selectedIncluded := false
-    count := 0
-    try {
-        for candidateHwnd in WinGetList() {
-            candidateReason := ""
-            if !IsUsableOkwwFinalWindow(candidateHwnd, &candidateReason, true, true)
-                continue
-            count += 1
-            if (selectedHwnd && candidateHwnd = selectedHwnd)
-                selectedIncluded := true
-        }
-    }
-    return count
-}
-
-ValidateOkwwManagerHandoffTarget(report, &currentTitle := "", &reason := "",
-    &candidateCount := 0) {
-    currentTitle := ""
-    reason := ""
-    candidateCount := 0
-    if !IsObject(report) || !report.HasOwnProp("hwnd") || !report.HasOwnProp("pid") {
-        reason := "report_shape_invalid"
-        return false
-    }
-
-    hwnd := report.hwnd
-    if !hwnd || !WinExist("ahk_id " hwnd) {
-        reason := "window_missing"
-        return false
-    }
-    try {
-        actualPid := WinGetPID("ahk_id " hwnd)
-        if (actualPid != report.pid) {
-            reason := "pid_mismatch reported=" report.pid " actual=" actualPid
-            return false
-        }
-        identityReason := ""
-        if !IsUsableOkwwFinalWindow(hwnd, &identityReason, true, true) {
-            reason := "identity_or_health_invalid:" identityReason
-            return false
-        }
-        candidateCount := CountUsableOkwwFinalWindows(&selectedIncluded, hwnd)
-        if !selectedIncluded {
-            reason := "selected_not_in_healthy_candidate_set"
-            return false
-        }
-        currentTitle := WinGetTitle("ahk_id " hwnd)
-        return true
-    } catch as e {
-        reason := "target_inspect_failed:" e.Message
-        return false
-    }
-}
-
-ReadAndValidateOkwwManagerHandoff(reportPath, expectedNonce) {
-    try {
-        nonce := IniRead(reportPath, "handoff", "nonce", "")
-        result := IniRead(reportPath, "handoff", "result", "")
-        pidText := IniRead(reportPath, "handoff", "pid", "")
-        hwndText := IniRead(reportPath, "handoff", "hwnd", "")
-        reportedTitle := IniRead(reportPath, "handoff", "title", "")
-        candidateCountText := IniRead(reportPath, "handoff", "candidateCount", "")
-        selectionSource := IniRead(reportPath, "handoff", "selectionSource", "")
-        if (nonce != expectedNonce)
-            return { ok: false, reason: "nonce_mismatch" }
-        if !RegExMatch(result, "^[0-9A-Za-z_-]{1,96}$")
-            return { ok: false, reason: "result_invalid" }
-        pid := Integer(pidText)
-        hwnd := Integer(hwndText)
-        reportedCandidateCount := Integer(candidateCountText)
-        if (pid <= 0 || hwnd <= 0 || reportedCandidateCount < 1)
-            return { ok: false, reason: "pid_or_hwnd_invalid" }
-        if !RegExMatch(selectionSource, "^[0-9A-Za-z_-]{1,96}$")
-            return { ok: false, reason: "selection_source_invalid" }
-        if (reportedCandidateCount > 1)
-            return {
-                ok: false,
-                reason: "reported_candidate_count_ambiguous",
-                ambiguousCount: reportedCandidateCount
+            if !IsObject(io) {
+                io := GameConnectIo(hwnd)
+                io.generation := generationNonce
+                io.token := GM_LoginScheduleToken()
             }
-
-        report := {
-            ok: true,
-            nonce: nonce,
-            result: result,
-            pid: pid,
-            hwnd: hwnd,
-            title: reportedTitle,
-            candidateCount: reportedCandidateCount,
-            selectionSource: selectionSource
-        }
-        currentTitle := ""
-        liveReason := ""
-        liveCandidateCount := 0
-        if !ValidateOkwwManagerHandoffTarget(report, &currentTitle, &liveReason,
-            &liveCandidateCount)
-            return { ok: false, reason: liveReason }
-        if (liveCandidateCount > 1)
-            return {
-                ok: false,
-                reason: "live_candidate_count_ambiguous",
-                ambiguousCount: liveCandidateCount
+            ; 軟暫停恢復只接受原輪次與區服；不得將新排程套用到舊畫面。
+            if generationNonce < 0 && !io.sent && io.Intent() = "PAUSE" && RC_IsPaused() {
+                Sleep 0
+                continue
             }
-        report.currentTitle := currentTitle
-        return report
-    } catch as e {
-        return { ok: false, reason: "read_failed:" e.Message }
-    }
-}
-
-GetOkwwFinalWindowSignature(hwnd) {
-    if !hwnd || !WinExist("ahk_id " hwnd)
-        return ""
-    pid := 0
-    try pid := WinGetPID("ahk_id " hwnd)
-    return (pid > 0) ? (pid "|" hwnd) : ""
-}
-
-CaptureOkwwFinalWindowSignatures() {
-    signatures := Map()
-    try {
-        for hwnd in WinGetList() {
-            identityReason := ""
-            if !IsOkwwFinalWindowIdentity(hwnd, &identityReason)
+            token := GM_LoginScheduleToken()
+            if io.Intent() != "RUN" || io.Alive() != true || schedule != GMHost_ScheduleKey(GM_CONTROLLER)
+                return {ok:false,phase:"connect_cancelled"}
+            if generationNonce < 0
+                io.token := token
+            ; 前景由使用者掌握；只等候，不呼叫啟用視窗或標題列點擊。
+            if io.Foreground() != hwnd {
                 continue
-            signature := GetOkwwFinalWindowSignature(hwnd)
-            if (signature != "")
-                signatures[signature] := true
-        }
-    }
-    return signatures
-}
-
-FindBestOkwwFinalWindow(&selectedTitle := "", excludePid := 0,
-    excludedSignatures := 0, requireOutsideSnapshot := false, &eligibleCount := 0) {
-    selectedTitle := ""
-    eligibleCount := 0
-    bestHwnd := 0
-    bestScore := -1
-
-    ; WinGetList 依 Z-order 由前到後；只接受健康視窗，最小化視窗則只放寬
-    ; 尺寸條件（真正操作前會先還原再完整驗證）。避免舊的 hung／disabled／
-    ; cloaked pythonw 殘窗比新視窗更早被穩定命中。
-    zOrderBonus := 1000
-    try {
-        for hwnd in WinGetList() {
-            pid := 0
-            try pid := WinGetPID("ahk_id " hwnd)
-            if (excludePid > 0 && pid = excludePid)
-                continue
-
-            if (requireOutsideSnapshot && IsObject(excludedSignatures)) {
-                signature := pid "|" hwnd
-                if excludedSignatures.Has(signature)
+            }
+            ; 平日暫停未必變更維護版本，另比對軟暫停累計時間，涵蓋覆核途中已恢復的情況。
+            pausedMs := __SOFT_PAUSE_TOTAL_MS
+            allowed := GM_BeforeConnect()
+            if allowed {
+                obs := io.Observe(true)
+                if !IsObject(obs.candidate)
                     continue
             }
-
-            reason := ""
-            if !IsUsableOkwwFinalWindow(hwnd, &reason, true, true)
-                continue
-            eligibleCount += 1
-
-            width := 0
-            height := 0
-            try WinGetPos(, , &width, &height, "ahk_id " hwnd)
-            score := zOrderBonus
-            foregroundRelation := GetForegroundRelationToTarget(hwnd)
-            if (foregroundRelation = "exact")
-                score += 10000
-            else if IsSafeInputWindowRelation(foregroundRelation, "family")
-                score += 8000
-            else if (foregroundRelation = "same_process")
-                score += 500
-            try score += (WinGetMinMax("ahk_id " hwnd) = -1 ? 0 : 2000)
-            score += Min(1500, (width * height) // 1000)
-
-            if (score > bestScore) {
-                bestScore := score
-                bestHwnd := hwnd
-                selectedTitle := WinGetTitle("ahk_id " hwnd)
+            if !allowed || !io.Confirm(obs) {
+                if generationNonce < 0 && !io.sent && (RC_IsPaused() || pausedMs != __SOFT_PAUSE_TOTAL_MS)
+                    && io.Intent() != "STOP" && schedule = GMHost_ScheduleKey(GM_CONTROLLER) {
+                    Sleep 0
+                    continue
+                }
+                return {ok:false,phase:allowed ? "connect_guard" : "connect_gate"}
             }
-            zOrderBonus -= 1
+            WriteStep("鳴潮連接","已送出一次，等待主畫面驗證")
+            ready := WaitEscMenuOCR(hwnd,50,generationNonce)
+            if !GameReadyGenerationValid(generationNonce)
+                return {ok:false,phase:"superseded"}
+            if ready
+                return {ok:true,phase:"connected_ready"}
+            break
+        } catch as e {
+            WriteLog("連接未完成：" e.Message,"WARN")
+            return {ok:false,phase:"connect_exception"}
         }
     }
-    return bestHwnd
-}
-
-IsOkwwFinalWindowIdentity(hwnd, &reason := "") {
-    reason := ""
-    if !hwnd || !WinExist("ahk_id " hwnd) {
-        reason := "window_missing"
-        return false
-    }
-
-    try {
-        title := WinGetTitle("ahk_id " hwnd)
-        procName := StrLower(WinGetProcessName("ahk_id " hwnd))
-        if (procName != "pythonw.exe"
-            || !RegExMatch(title, "i)^OK-WW\s+v[\d.]+\s+Global(?:\s*-\s*OK-WW)?\s*$")) {
-            reason := "identity_mismatch"
-            return false
-        }
-
-        root := DllCall("user32\GetAncestor", "ptr", hwnd, "uint", 2, "ptr")
-        if (root && root != hwnd) {
-            reason := "not_top_level"
-            return false
-        }
-        return true
-    } catch as e {
-        reason := "identity_inspect_failed:" e.Message
-        return false
-    }
-}
-
-ProbeOkwwMainUiReady(hwnd, &reason := "", maxCacheAgeMs := 1200) {
-    global __OKWW_MAIN_UI_PROBE_CACHE
-    reason := ""
-    if !IsOkwwFinalWindowIdentity(hwnd, &reason)
-        return false
-
-    cacheKey := String(hwnd)
-    nowTick := MonotonicTickMs()
-    if (__OKWW_MAIN_UI_PROBE_CACHE.Has(cacheKey)) {
-        cached := __OKWW_MAIN_UI_PROBE_CACHE[cacheKey]
-        if (nowTick - cached.tick <= maxCacheAgeMs) {
-            reason := cached.reason
-            return cached.ready
-        }
-    }
-
-    ready := false
-    kind := "unknown"
-    summary := ""
-    probeReason := "main_ui_ocr_unknown"
-    try {
-        ocr := RapidOcr()
-        blocks := CaptureOkwwOcr(hwnd, ocr, "主程式內容守門")
-        kind := OKWW_ClassifyWindowOcrBlocks(blocks)
-        summary := SummarizeOkwwOcrBlocks(blocks, 0, 24)
-        ready := OKWW_IsOperationalContentKind(kind)
-        probeReason := ready ? "" : (kind = "update"
-            ? "okww_shell_not_fully_loaded" : "main_ui_markers_not_ready")
-    } catch as e {
-        probeReason := "main_ui_probe_failed:" e.Message
-    }
-
-    previousKind := ""
-    previousLogTick := 0
-    if __OKWW_MAIN_UI_PROBE_CACHE.Has(cacheKey) {
-        previous := __OKWW_MAIN_UI_PROBE_CACHE[cacheKey]
-        previousKind := previous.kind
-        previousLogTick := previous.logTick
-    }
-    shouldLog := (kind != previousKind || nowTick - previousLogTick >= 10000)
-    __OKWW_MAIN_UI_PROBE_CACHE[cacheKey] := {
-        tick: nowTick,
-        ready: ready,
-        kind: kind,
-        reason: probeReason,
-        logTick: shouldLog ? nowTick : previousLogTick
-    }
-    if shouldLog {
-        WriteLog("OKWW 主程式內容守門 | hwnd=" hwnd " kind=" kind
-            " ready=" (ready ? 1 : 0) " | OCR=" summary,
-            "INFO")
-    }
-    reason := probeReason
-    return ready
-}
-
-PrepareOkwwWindowForInput(hwnd, &reason := "") {
-    reason := ""
-    if !IsOkwwFinalWindowIdentity(hwnd, &reason)
-        return false
-
-    restoreReason := ""
-    if !RestoreMinimizedWindowPreservingPlacement(hwnd, "OKWW 輸入準備", &restoreReason) {
-        reason := "restore_failed:" restoreReason
-        return false
-    }
-    return IsUsableOkwwFinalWindow(hwnd, &reason, false, true)
-}
-
-IsUsableOkwwFinalWindow(hwnd, &reason := "", allowMinimized := false,
-    requireMainUiReady := false) {
-    if !IsOkwwFinalWindowIdentity(hwnd, &reason)
-        return false
-
-    try {
-
-        if !DllCall("user32\IsWindowVisible", "ptr", hwnd, "int") {
-            reason := "not_visible"
-            return false
-        }
-        if !DllCall("user32\IsWindowEnabled", "ptr", hwnd, "int") {
-            reason := "not_enabled"
-            return false
-        }
-
-        exStyle := WinGetExStyle("ahk_id " hwnd)
-        if (exStyle & 0x08000000) { ; WS_EX_NOACTIVATE
-            reason := "no_activate_style"
-            return false
-        }
-        if DllCall("user32\IsHungAppWindow", "ptr", hwnd, "int") {
-            reason := "window_hung"
-            return false
-        }
-
-        cloaked := Buffer(4, 0)
-        try {
-            hr := DllCall("dwmapi\DwmGetWindowAttribute", "ptr", hwnd, "uint", 14,
-                "ptr", cloaked.Ptr, "uint", 4, "int")
-            if (hr = 0 && NumGet(cloaked, 0, "uint") != 0) {
-                reason := "cloaked"
-                return false
-            }
-        }
-
-        minMax := WinGetMinMax("ahk_id " hwnd)
-        if (allowMinimized && minMax = -1) {
-            if requireMainUiReady && !ProbeOkwwMainUiReady(hwnd, &reason)
-                return false
-            return true
-        }
-
-        width := 0
-        height := 0
-        WinGetPos(, , &width, &height, "ahk_id " hwnd)
-        if (width < 500 || height < 280) {
-            reason := "window_too_small"
-            return false
-        }
-        if requireMainUiReady && !ProbeOkwwMainUiReady(hwnd, &reason)
-            return false
-        return true
-    } catch as e {
-        reason := "inspect_failed:" e.Message
-        return false
-    }
-}
-
-; C) OKWW F11 自動登入後的遊戲就緒驗證。
-;    20+30 秒只用來決定是否進入載入寬限，不可直接把仍存在的遊戲判為失敗。
-WaitGameReadyAfterOkwwF11(hwnd, firstWaitSec := 20, afterClickWaitSec := 30,
-    loadingGraceSec := 150) {
-    global LAST_INPUT_ACTIVATION_FAILURE_CODE, LAST_INPUT_ACTIVATION_FAILURE_DETAIL
-
-    WriteStep("OKWW F11 後遊戲就緒", "第一階段背景等待 " firstWaitSec " 秒")
-    if WaitEscMenuOCR(hwnd, firstWaitSec) {
-        WriteStepResult("OKWW F11 後遊戲就緒", true, "第一階段已檢測到主畫面；未點擊遊戲")
-        return {
-            ok: true,
-            centerClicked: false,
-            phase: "initial_ready",
-            clickFailureCode: "",
-            clickFailureDetail: "",
-            loadingGraceUsed: false,
-            loadingGraceSec: 0,
-            loadingState: "not_checked",
-            gameWindowAlive: true
-        }
-    }
-
-    WriteLog("OKWW F11 後 " firstWaitSec " 秒仍未檢測到主畫面；準備短暫啟用鳴潮並點擊客戶區正中央", "WARN")
-    if GM_GAME_MAINTENANCE_HIT || GM_GameMaintenanceProbe(hwnd,true)
-        return {ok:false,centerClicked:false,phase:"maintenance"}
-    WriteStep("OKWW F11 後遊戲就緒", "第一階段逾時，執行一次中心左鍵", "WARN")
-
+    if !GameReadyGenerationValid(generationNonce)
+        return {ok:false,phase:"superseded"}
+    if IsObject(io) && !io.sent
+        return {ok:false,phase:"connect_unconfirmed"}
+    if GM_GAME_MAINTENANCE_HIT
+        return {ok:false,phase:"maintenance"}
     hwnd := GetWutheringGameHwnd()
-    centerClicked := ClickWutheringClientCenter(hwnd, "OKWW F11 後自動登入喚醒")
-    clickFailureCode := ""
-    clickFailureDetail := ""
-    if !centerClicked {
-        ; 在點擊失敗的當下立刻固化原因。接下來 30 秒的 timer／遠端 hook
-        ; 可能另行做前景操作，不可到階段結束才讀取可變全域。
-        clickFailureCode := LAST_INPUT_ACTIVATION_FAILURE_CODE
-        clickFailureDetail := LAST_INPUT_ACTIVATION_FAILURE_DETAIL
-        if (clickFailureCode = "WINDOW_FOREGROUND_DENIED")
-            clickFailureCode := "GAME_CENTER_FOREGROUND_DENIED"
-        else if (clickFailureCode = "")
-            clickFailureCode := "GAME_CENTER_INPUT_NOT_READY"
-    }
-    if centerClicked {
-        WriteLog("遊戲客戶區正中央左鍵已送出；開始第二階段背景等待 " afterClickWaitSec " 秒")
-    } else {
-        WriteLog("遊戲客戶區正中央左鍵未能送出；仍進入第二階段背景等待 "
-            afterClickWaitSec " 秒 | code=" clickFailureCode
-            " detail=" clickFailureDetail, "WARN")
-    }
-
-    Sleep 800
-    hwnd := GetWutheringGameHwnd()
-    if WaitEscMenuOCR(hwnd, afterClickWaitSec) {
-        WriteStepResult("OKWW F11 後遊戲就緒", true,
-            "第二階段已檢測到主畫面；中心左鍵=" (centerClicked ? "成功" : "失敗"))
-        return {
-            ok: true,
-            centerClicked: centerClicked,
-            phase: "after_click_ready",
-            clickFailureCode: clickFailureCode,
-            clickFailureDetail: clickFailureDetail,
-            loadingGraceUsed: false,
-            loadingGraceSec: 0,
-            loadingState: "not_checked",
-            gameWindowAlive: true
-        }
-    }
-
-    ; 2026-09-02 MyTUF 實機影片證明：第二階段結束時遊戲已在 80% 載入畫面，
-    ; 舊邏輯立刻重啟會把載入進度歸零並形成重啟風暴。只要受驗證的遊戲視窗仍在，
-    ; 就追加載入寬限；登入頁 OCR 僅用於診斷，不用來中斷仍可能完成的載入。
-    hwnd := GetWutheringGameHwnd()
-    if !hwnd {
-        WriteStepResult("OKWW F11 後遊戲就緒", false,
-            "第二階段逾時且遊戲視窗已消失；中心左鍵=" (centerClicked ? "成功" : "失敗"))
-        return {
-            ok: false,
-            centerClicked: centerClicked,
-            phase: "game_window_missing_before_grace",
-            clickFailureCode: clickFailureCode,
-            clickFailureDetail: clickFailureDetail,
-            loadingGraceUsed: false,
-            loadingGraceSec: loadingGraceSec,
-            loadingState: "window_missing",
-            gameWindowAlive: false
-        }
-    }
-
-    loadingState := "transition_or_loading"
+    if !hwnd
+        return {ok:false,phase:"game_window_missing_before_grace"}
+    loadingState := "載入中或狀態未知"
     try {
         if IsLoginScreenByOcr(hwnd)
-            loadingState := "login_screen_still_visible"
-    } catch as e {
-        loadingState := "ocr_unknown"
-        WriteLog("第二階段逾時後登入畫面狀態 OCR 失敗；仍保留載入寬限：" e.Message, "WARN")
+            loadingState := "登入頁仍可見"
     }
-
-    WriteLog("第二階段 " afterClickWaitSec " 秒已到，但遊戲視窗仍存在"
-        "；邊界畫面狀態=" loadingState
-        "；為避免載入中誤重啟，追加 " loadingGraceSec " 秒背景載入寬限", "WARN")
-    WriteStep("OKWW F11 後遊戲就緒",
-        "遊戲仍存活，進入 " loadingGraceSec " 秒載入寬限；狀態=" loadingState, "WARN")
-    if WaitEscMenuOCR(hwnd, loadingGraceSec) {
-        WriteStepResult("OKWW F11 後遊戲就緒", true,
-            "載入寬限內檢測到主畫面；中心左鍵=" (centerClicked ? "成功" : "失敗")
-            "；邊界狀態=" loadingState)
-        return {
-            ok: true,
-            centerClicked: centerClicked,
-            phase: "loading_grace_ready",
-            clickFailureCode: clickFailureCode,
-            clickFailureDetail: clickFailureDetail,
-            loadingGraceUsed: true,
-            loadingGraceSec: loadingGraceSec,
-            loadingState: loadingState,
-            gameWindowAlive: true
-        }
-    }
-
-    gameWindowAlive := !!GetWutheringGameHwnd()
-    WriteStepResult("OKWW F11 後遊戲就緒", false,
-        "載入寬限仍逾時；中心左鍵=" (centerClicked ? "成功" : "失敗")
-        "；邊界狀態=" loadingState
-        "；遊戲視窗=" (gameWindowAlive ? "仍存在" : "已消失"))
-    return {
-        ok: false,
-        centerClicked: centerClicked,
-        phase: "loading_grace_timeout",
-        clickFailureCode: clickFailureCode,
-        clickFailureDetail: clickFailureDetail,
-        loadingGraceUsed: true,
-        loadingGraceSec: loadingGraceSec,
-        loadingState: loadingState,
-        gameWindowAlive: gameWindowAlive
-    }
-}
-
-; D) 短暫啟用鳴潮後，以實體滑鼠點擊遊戲客戶區正中央。
-;    僅在實際操作期間暫時置頂，finally 一律取消，不改變普通／最大化視窗尺寸。
-ClickWutheringClientCenter(hwnd, context := "") {
-    global LAST_INPUT_ACTIVATION_FAILURE_CODE, LAST_INPUT_ACTIVATION_FAILURE_DETAIL
-    LAST_INPUT_ACTIVATION_FAILURE_CODE := ""
-    LAST_INPUT_ACTIVATION_FAILURE_DETAIL := ""
-
-    if !hwnd || !WinExist("ahk_id " hwnd)
-        hwnd := GetWutheringGameHwnd()
-    if !hwnd || !WinExist("ahk_id " hwnd) {
-        LAST_INPUT_ACTIVATION_FAILURE_CODE := "GAME_CENTER_INPUT_NOT_READY"
-        LAST_INPUT_ACTIVATION_FAILURE_DETAIL := "找不到有效鳴潮視窗；context=" context
-        WriteLog("遊戲中心點擊失敗：找不到有效鳴潮視窗 | context=" context, "WARN")
-        return false
-    }
-
-    try {
-        ; 中心座標必須在下層完成互動桌面檢查並還原最小化視窗後才計算。
-        return ClickWutheringClientPointForInput(hwnd, 0, 0,
-            context "｜客戶區正中央", true)
-    } catch as e {
-        LAST_INPUT_ACTIVATION_FAILURE_CODE := "GAME_CENTER_INPUT_NOT_READY"
-        LAST_INPUT_ACTIVATION_FAILURE_DETAIL := "中心點擊例外：" e.Message
-        WriteLog("遊戲中心點擊失敗：" e.Message " | context=" context, "WARN")
-        return false
-    }
+    if !GameReadyGenerationValid(generationNonce)
+        return {ok:false,phase:"superseded"}
+    WriteLog("遊戲仍在，追加載入寬限 " loadingGraceSec " 秒；" loadingState,"WARN")
+    ready := WaitEscMenuOCR(hwnd, loadingGraceSec,generationNonce)
+    if !GameReadyGenerationValid(generationNonce)
+        return {ok:false,phase:"superseded"}
+    if ready
+        return {ok:true,phase:"loading_grace_ready"}
+    return {ok:false,phase:"loading_grace_timeout"}
 }
 
 ClickWutheringClientPointForInput(hwnd, clientPointX, clientPointY, context := "",
@@ -7629,37 +5409,12 @@ SetLrmcRunResumeReady(ready, detail := "") {
 CaptureRestartProcessSnapshot() {
     gameState := ProcessExist("Client-Win64-Shipping.exe") ? "running" : "missing"
     lrmcState := ProcessExist("LRMCAI.exe") ? "running" : "missing"
-    okwwState := GetOkwwRuntimeSnapshotState()
-    return "game=" gameState ", lrmc=" lrmcState ", okww=" okwwState
-}
-
-GetOkwwRuntimeSnapshotState() {
-    try {
-        wmi := ComObjGet("winmgmts:")
-        query := "Select ProcessId, Name, CommandLine from Win32_Process where Name='pythonw.exe'"
-        for proc in wmi.ExecQuery(query) {
-            pid := proc.ProcessId + 0
-            cmdLine := ""
-            try cmdLine := proc.CommandLine
-            if IsOkwwPythonProcess(pid, cmdLine)
-                return "running(host=pythonw.exe,pid=" pid ")"
-        }
-    } catch as e {
-        WriteLog("建立重啟快照時掃描 OKWW pythonw 失敗：" e.Message, "WARN")
-    }
-
-    launcherPid := ProcessExist("ok-ww.exe")
-    if launcherPid
-        return "running(host=ok-ww.exe,pid=" launcherPid ")"
-
-    return "missing"
+    return "game=" gameState ", lrmc=" lrmcState
 }
 
 IsForegroundInputFailureCode(reasonCode) {
     code := StrUpper(Trim(reasonCode, " `t`r`n"))
     return (code = "WINDOW_FOREGROUND_DENIED"
-        || code = "OKWW_F11_FOREGROUND_FAILED"
-        || code = "OKWW_F11_FOREGROUND_LOST"
         || code = "GAME_CENTER_FOREGROUND_DENIED")
 }
 
@@ -7849,7 +5604,7 @@ ResolveManagedTargetExePath(exeName) {
         relative := name = "wuthering waves.exe" ? "\Wuthering Waves.exe" : "\Client\Binaries\Win64\Client-Win64-Shipping.exe"
         return GMHost_CanonicalPath(GM_CONTROLLER.install.gameRoot relative)
     }
-    key := name = "lrmcai.exe" ? "LRMC" : name = "ok-ww.exe" ? "OKWW" : ""
+    key := name = "lrmcai.exe" ? "LRMC" : ""
     if key = ""
         return ""
     path := IniReadSafe(CFG_FILE,"paths",key,"")
@@ -7925,7 +5680,6 @@ CloseManagedAhkForSelfHealing(scriptNames) {
 }
 
 PerformSafeSelfHealing(policy) {
-    global dataDir
     summary := ""
     if policy.circuitOpen {
         try TryStopScreenRecording("同錯誤連續 " policy.consecutive
@@ -7933,28 +5687,18 @@ PerformSafeSelfHealing(policy) {
     }
 
     switch policy.category {
-        case "okww":
-            summary := RestartOnlyOkwwForAutoBattleRetry()
         case "server_switch":
             gameClosed := CloseExactProcessForSelfHealing("Client-Win64-Shipping.exe", "鳴潮")
-            okwwClosed := CloseOkwwLauncherProcessesOnly() + CloseOkwwPythonProcesses()
-            summary := "game_closed=" gameClosed " okww_closed=" okwwClosed
-        case "synthesis":
-            scriptsClosed := CloseManagedAhkForSelfHealing("聲骸合成\.ahk")
-            try FileDelete(dataDir "\synthesis_restart.flag")
-            summary := "synthesis_ahk_closed=" scriptsClosed " stale_flag_cleared=1"
+            summary := "game_closed=" gameClosed
         case "lrmc":
             lrmcClosed := CloseExactProcessForSelfHealing("LRMCAI.exe", "LRMCAI")
             scriptsClosed := CloseManagedAhkForSelfHealing("開啟LRMC\.ahk")
             summary := "lrmc_closed=" lrmcClosed " manager_closed=" scriptsClosed
         case "game":
             gameClosed := CloseExactProcessForSelfHealing("Client-Win64-Shipping.exe", "鳴潮")
-            okwwClosed := CloseOkwwManagerScriptsOnly()
-                + CloseOkwwLauncherProcessesOnly() + CloseOkwwPythonProcesses()
-            summary := "game_closed=" gameClosed " okww_closed=" okwwClosed
+            summary := "game_closed=" gameClosed
         default:
-            scriptsClosed := CloseManagedAhkForSelfHealing(
-                "自動開啟OKWW\.ahk|開啟LRMC\.ahk|聲骸合成\.ahk")
+            scriptsClosed := CloseManagedAhkForSelfHealing("開啟LRMC\.ahk")
             summary := "managed_aux_closed=" scriptsClosed
     }
     WriteLog("自動修復動作完成 | category=" policy.category
@@ -8046,14 +5790,13 @@ RequestRestart(reason, level := "ERROR", resumeLrmc := false, reasonCode := "UNS
     try PerformanceTelemetry_MarkIncident(reasonCode, stage, detail)
     WriteStep("重啟請求", detail, level)
 
-    probeKind := (InStr(reasonCode, "GAME_") || InStr(stage, "鳴潮")) ? "game" : "okww"
 
     ; 鎖定畫面、RDP 斷線或切到非互動桌面時，重啟任何程式都拿不到輸入，
     ; 因此直接保留遠端 STOP／心跳並等待；同時寄出一次明確通知。
     if (reasonCode = "INTERACTIVE_DESKTOP_UNAVAILABLE") {
         LAST_RESTART_RECOVERY := "互動桌面不可用；等待恢復後乾淨重啟（不計重啟額度）"
         NotifyUiInputBlockedOnce(reasonCode, stage, reason, 0)
-        if !WaitForInteractiveDesktopBeforeRestart(probeKind)
+        if !WaitForInteractiveDesktopBeforeRestart()
             return
         RestartAutoScript(reason, false)
         return
@@ -8066,18 +5809,18 @@ RequestRestart(reason, level := "ERROR", resumeLrmc := false, reasonCode := "UNS
             "code=" reasonCode " | stage=" stage)
         if ForegroundBlockerShouldWaitWithoutRecreate(
             LAST_INPUT_ACTIVATION_BLOCKER_KIND, false) {
-            LAST_RESTART_RECOVERY := "Windows 通知佔用前景；保留 OKWW／鳴潮並等待解除（不重啟）"
+            LAST_RESTART_RECOVERY := "Windows 通知佔用前景；保留 鳴潮並等待解除（不重啟）"
             WriteLog("已確認 Windows 通知視窗佔用前景；略過首次與週期性重啟"
                 . " | blocker={" LAST_INPUT_ACTIVATION_BLOCKER_DETAIL "}", "WARN")
             NotifyUiInputBlockedOnce(reasonCode, stage, reason, foregroundStreak)
-            if !WaitForInteractiveDesktopBeforeRestart(probeKind)
+            if !WaitForInteractiveDesktopBeforeRestart()
                 return
             RestartAutoScript(reason, false)
             return
         }
         if (foregroundStreak = 1) {
             LAST_RESTART_RECOVERY := "首次前景拒絕；先做一次不計額度的乾淨重啟"
-            WriteLog("首次前景輸入被拒絕：先重建 OKWW／鳴潮視窗，不消耗 10 次重啟額度", "WARN")
+            WriteLog("首次前景輸入被拒絕：先重建 鳴潮視窗，不消耗 10 次重啟額度", "WARN")
             RestartAutoScript(reason, false)
             return
         }
@@ -8085,7 +5828,7 @@ RequestRestart(reason, level := "ERROR", resumeLrmc := false, reasonCode := "UNS
         LAST_RESTART_RECOVERY := "連續 " foregroundStreak
             . " 次前景拒絕；等待 UI 輸入恢復後乾淨重啟（不計重啟額度）"
         NotifyUiInputBlockedOnce(reasonCode, stage, reason, foregroundStreak)
-        if !WaitForInteractiveDesktopBeforeRestart(probeKind)
+        if !WaitForInteractiveDesktopBeforeRestart()
             return
         RestartAutoScript(reason, false)
         return
@@ -8102,44 +5845,28 @@ RequestRestart(reason, level := "ERROR", resumeLrmc := false, reasonCode := "UNS
     RestartAutoScript(reason)
 }
 
-ProbeForegroundAccessForRecovery(preferredKind, &detail := "", &recreateRecommended := false,
+ProbeForegroundAccessForRecovery(&detail := "", &recreateRecommended := false,
     &foregroundBlockerKind := "") {
     global LAST_INPUT_ACTIVATION_FAILURE_CODE, LAST_INPUT_ACTIVATION_BLOCKER_KIND
     detail := ""
     recreateRecommended := false
     foregroundBlockerKind := ""
-    hwnd := 0
-    targetName := preferredKind
-    if (preferredKind = "okww") {
-        title := ""
-        hwnd := FindBestOkwwFinalWindow(&title)
-        if hwnd {
-            detail := "target=okww hwnd=" hwnd " title=" title
-            usableReason := ""
-            if !IsUsableOkwwFinalWindow(hwnd, &usableReason, true, true) {
-                recreateRecommended := true
-                detail .= " structural_failure=" usableReason
-                return false
-            }
+    targetName := "game"
+    hwnd := GetWutheringGameHwnd()
+    if hwnd {
+        primaryHwnd := ResolveWutheringPrimaryInputWindow(hwnd)
+        if !primaryHwnd {
+            recreateRecommended := true
+            detail := "target=game hwnd=" hwnd " structural_failure=primary_window_missing"
+            return false
         }
-    } else {
-        targetName := "game"
-        hwnd := GetWutheringGameHwnd()
-        if hwnd {
-            primaryHwnd := ResolveWutheringPrimaryInputWindow(hwnd)
-            if !primaryHwnd {
-                recreateRecommended := true
-                detail := "target=game hwnd=" hwnd " structural_failure=primary_window_missing"
-                return false
-            }
-            hwnd := primaryHwnd
-            detail := "target=game hwnd=" hwnd
-            usableReason := ""
-            if !IsUsableWutheringInputWindow(hwnd, &usableReason) {
-                recreateRecommended := true
-                detail .= " structural_failure=" usableReason
-                return false
-            }
+        hwnd := primaryHwnd
+        detail := "target=game hwnd=" hwnd
+        usableReason := ""
+        if !IsUsableWutheringInputWindow(hwnd, &usableReason) {
+            recreateRecommended := true
+            detail .= " structural_failure=" usableReason
+            return false
         }
     }
 
@@ -8153,17 +5880,7 @@ ProbeForegroundAccessForRecovery(preferredKind, &detail := "", &recreateRecommen
     ok := ForceActivateWindowForInput(hwnd, 1800,
         "等待 UI 輸入恢復探測｜" targetName, relationPolicy)
     foregroundBlockerKind := LAST_INPUT_ACTIVATION_BLOCKER_KIND
-    if (ok && preferredKind = "okww") {
-        safetyReason := ""
-        if !IsSafeOkwwKeyboardForeground(hwnd, &relation, &foregroundHwnd, &safetyReason) {
-            detail .= " activation=unsafe relation=" relation " foreground=" foregroundHwnd
-                . " reason=" safetyReason
-            return false
-        }
-        detail .= " activation=ok relation=" relation " foreground=" foregroundHwnd
-        return true
-    }
-    if (ok && preferredKind = "game") {
+    if ok {
         inputReason := ""
         if !IsUsableWutheringInputWindow(hwnd, &inputReason) {
             detail .= " activation=unsafe reason=" inputReason
@@ -8174,9 +5891,8 @@ ProbeForegroundAccessForRecovery(preferredKind, &detail := "", &recreateRecommen
     return ok
 }
 
-WaitForInteractiveDesktopBeforeRestart(preferredKind := "game") {
+WaitForInteractiveDesktopBeforeRestart() {
     global __WAITING_FOR_INTERACTIVE_DESKTOP, REMOTE_CONTROL_ACTIVE
-    global __OKWW_MINIMIZE_SWEEP_REMAINING
     global REMOTE_STOP_IN_PROGRESS, __CLEAN_FINAL_EXIT_REQUESTED
 
     acquired := false
@@ -8199,8 +5915,6 @@ WaitForInteractiveDesktopBeforeRestart(preferredKind := "game") {
         ; 遠端命令輪詢、心跳與 STOP 仍由 RemoteControlFirestore 繼續運作。
         try StopRuntimeDiagnostics()
         try SetTimer(CrashWatcherTick, 0)
-        try SetTimer(DelayedOkwwMinimizeSweep, 0)
-        __OKWW_MINIMIZE_SWEEP_REMAINING := 0
         try TryStopScreenRecording("等待解鎖／UI 輸入恢復，先正常封口")
 
         WriteStep("等待可互動桌面",
@@ -8222,7 +5936,7 @@ WaitForInteractiveDesktopBeforeRestart(preferredKind := "game") {
             recreateRecommended := false
             foregroundBlockerKind := ""
             if (state.ok && !paused)
-                probeOk := ProbeForegroundAccessForRecovery(preferredKind, &probeDetail,
+                probeOk := ProbeForegroundAccessForRecovery(&probeDetail,
                     &recreateRecommended, &foregroundBlockerKind)
 
             if (state.ok && !paused && probeOk) {
@@ -8378,10 +6092,8 @@ PrepareRestartRecoveryAttempt(mode, launcherPath, updateRequested := false) {
     if updateRequested {
         ; An updater must not replace files while an old input/recording helper
         ; is still alive. Failed close/read keeps this parent and retry gate.
-        CloseManagedAhkForSelfHealing("開啟LRMC\.ahk|自動開啟OKWW\.ahk|聲骸合成\.ahk")
+        CloseManagedAhkForSelfHealing("開啟LRMC\.ahk")
         CloseExactProcessForSelfHealing("LRMCAI.exe", "LRMCAI", mayTerminate)
-        CloseExactProcessForSelfHealing("ok-ww.exe", "OKWW", mayTerminate)
-        CloseOkwwPythonProcesses()
         detail := ""
         if !RRD_AssertDrained(&detail)
             throw Error("完整關閉尚未確認；未啟動更新器 | " detail)
@@ -8653,7 +6365,7 @@ MonitorRewardAndShutdown() {
     pausedLogged := false
     pendingPauseLogged := false
     pendingWarmupLogged := false
-    synthesisHeld := false
+    finishHeld := false
 
     __REWARD_MONITOR_ACTIVE := true
     __REWARD_MONITOR_COMPLETION_PENDING := (state.pendingReason != "")
@@ -8764,7 +6476,7 @@ MonitorRewardAndShutdown() {
             ; 事故優先於完成訊號。即使 GetRewardMonitorCompletionReason() 因為
             ; 已達放棄任務門檻而主動回傳空字串，仍必須撤銷既有 pending，
             ; 否則同一批 Log 先前保存的完成狀態可能搶在重啟判斷前關機。
-            holdCompletion := !(state.completionRecorded && CS_RewardAlreadySucceeded(state.key,state.pendingAt))
+            holdCompletion := !(state.completionRecorded && RewardMonitorPendingMatchesDisk(state,true))
                 && RewardMonitor_ShouldHoldCompletion(
                 state, REWARD_TASK_ABANDON_NEED_COUNT, REWARD_TASK_ABANDON_WINDOW_SEC)
             if holdCompletion {
@@ -8834,8 +6546,7 @@ MonitorRewardAndShutdown() {
 
             ; 解析期間可能收到新的遠端命令，主動操作前重新取得即時狀態。
             paused := REMOTE_CONTROL_ACTIVE && RC_IsPaused()
-            ; The reward signal is pending, not server completion. Only the
-            ; post-synthesis commit may mark complete or advance the server.
+            ; 暖機、事故觀察及遠端控制均放行後，才把待確認的領獎條件記為本輪完成。
             if (state.pendingReason != "") {
                 if paused {
                     if !pendingPauseLogged {
@@ -8847,27 +6558,24 @@ MonitorRewardAndShutdown() {
                         pendingWarmupLogged := true
                         WriteLog("收尾監測：暖機期間已命中完成條件，狀態已保存；暖機結束後安全收尾")
                     }
-                } else if !synthesisHeld {
+                } else if !finishHeld {
                     delaySec := Round(REWARD_SHUTDOWN_DELAY_MS / 1000)
-                    WriteLog("收尾監測：條件『" state.pendingReason "』已保存；" delaySec " 秒後執行最後一次聲骸合成，成功後才收尾")
-                    WriteStep("收尾聲骸合成", "領獎條件已保存；等待合成成功後才結束或切服")
-                    ShowTip("✅ 領獎完成，準備最後一次聲骸合成", 2000)
+                    WriteLog("收尾監測：條件『" state.pendingReason "』已保存；" delaySec " 秒後結束或切服")
+                    WriteStep("收尾監測", "領獎條件已保存，準備結束或切服")
                     if !WaitRewardMonitorForShutdown(REWARD_SHUTDOWN_DELAY_MS, "收尾監測命中後關閉延遲") {
                         WriteLog("收尾關閉延遲期間收到停止指令，已提前結束監測", "WARN")
                         return
                     }
 
-                    ; Keep child waiting/heartbeat interruptible. The helper
-                    ; owns only the final short PAUSE/STOP completion commit.
-                    synthesisResult := RewardMonitorFinishWithSynthesis(state)
-                    if synthesisResult = "completed" || synthesisResult = "stopped"
+                    finishResult := RewardMonitorFinish(state)
+                    if finishResult = "completed" || finishResult = "stopped"
                         return
-                    if synthesisResult = "paused" {
+                    if finishResult = "paused" {
                         pendingPauseLogged := false
-                        WriteLog("收尾合成／提交前收到 PAUSE；保留狀態等待 RUN", "WARN")
+                        WriteLog("收尾前收到 PAUSE，保留狀態等待 RUN", "WARN")
                     } else {
-                        synthesisHeld := true
-                        WriteStep("收尾合成未完成", "成功證據不足；保留本服與進度，不重複合成、不關閉、不跳服", "ERROR")
+                        finishHeld := true
+                        WriteStep("收尾未完成", "完成紀錄未確認，保留本服與進度，不關閉、不跳服", "ERROR")
                     }
                 }
             } else if (!paused && warmupFinished) {
@@ -8963,24 +6671,19 @@ MonitorRewardAndShutdown() {
     }
 }
 
-RewardMonitorFinishWithSynthesis(state) {
-    global REMOTE_STOP_IN_PROGRESS, EXITING_FROM_TRAY, __RESTART_IN_PROGRESS
-    global REMOTE_CONTROL_ACTIVE, __REWARD_MONITOR_COMPLETION_PENDING
-    ; The exact pending key/time must already survive a crash before input.
+RewardMonitorFinish(state) {
+    global REMOTE_STOP_IN_PROGRESS, EXITING_FROM_TRAY, __RESTART_IN_PROGRESS, REMOTE_CONTROL_ACTIVE
+    ; 關閉延遲結束後再次核對本服、時間及原因，避免誤用其他輪次的領獎紀錄。
     if state.pendingReason = "" || state.pendingAt = "" || !SaveRewardMonitorRuntimeState(state)
         || !RewardMonitorPendingMatchesDisk(state)
         return "failed"
-    result := CS_CompleteReward(state)
-    if result != "success"
-        return result
     previousCritical := Critical("On")
     try {
         if REMOTE_STOP_IN_PROGRESS || EXITING_FROM_TRAY || __RESTART_IN_PROGRESS
             return "stopped"
         if REMOTE_CONTROL_ACTIVE && RC_IsPaused()
             return "paused"
-        ; Retain durable pending through shutdown. A crash replays this commit
-        ; against CS's successful journal instead of generating another child.
+        ; 保留原始領獎時間，讓收尾中斷後能沿用同一筆紀錄完成切服或關閉。
         return HandleCycleFinishAndShutdown(state.pendingAt,state) ? "completed" : "failed"
     } finally Critical(previousCritical)
 }
@@ -8996,15 +6699,14 @@ RewardMonitorPendingMatchesDisk(state, requireRecorded := false) {
 
 CommitRewardMonitorCompleted(state) {
     global CFG_FILE, REWARD_MONITOR_STATE_SECTION
-    if !RewardMonitorPendingMatchesDisk(state) || !CS_RewardAlreadySucceeded(state.key,state.pendingAt)
+    if !RewardMonitorPendingMatchesDisk(state)
         return false
     try {
-        ; Never rewrite original key/time after child input. Only the monotonic
-        ; completed bit is committed, then reread before any schedule advance.
+        ; 只更新完成位元，回讀成功才可推進排程，不重寫領獎時間。
         if IniReadSafe(CFG_FILE,REWARD_MONITOR_STATE_SECTION,"completion_recorded","") != "1"
             IniWrite "1", CFG_FILE, REWARD_MONITOR_STATE_SECTION, "completion_recorded"
         if !RewardMonitorPendingMatchesDisk(state,true)
-            throw Error("合成完成提交回讀不一致")
+            throw Error("收尾完成紀錄回讀不一致")
         state.completionRecorded := true
         return true
     } catch as err {
@@ -9018,7 +6720,7 @@ CanReplaceCompletedRewardMonitorState() {
     key := IniReadSafe(CFG_FILE,REWARD_MONITOR_STATE_SECTION,"state_key","")
     at := IniReadSafe(CFG_FILE,REWARD_MONITOR_STATE_SECTION,"pending_at","")
     return IniReadSafe(CFG_FILE,REWARD_MONITOR_STATE_SECTION,"completion_recorded","") = "1"
-        && CS_RewardAlreadySucceeded(key,at)
+        && key != "" && at != "" && IniReadSafe(CFG_FILE,REWARD_MONITOR_STATE_SECTION,"pending_reason","") != ""
 }
 
 ClearCompletedRewardPendingOnFreshStart(isRestart, isNextServerCycle) {
@@ -9027,15 +6729,14 @@ ClearCompletedRewardPendingOnFreshStart(isRestart, isNextServerCycle) {
         return false
     try {
         if !FRS_ArchiveAndReset(CFG_FILE,REWARD_MONITOR_STATE_SECTION,
-            RuntimeFiles_RuntimeDir("completion-synthesis"),RuntimeFiles_RuntimeDir("fresh-start-history"),
-            () => CompletionSynthesisIo().Drained())
+            RuntimeFiles_RuntimeDir("fresh-start-history"), () => RRD_AssertDrained(&detail,true))
             return false
     } catch as err {
         WriteLog("全新啟動無法歸檔／清除舊失敗狀態；停止本次啟動：" err.Message,"ERROR")
         return false
     }
     __REWARD_MONITOR_COMPLETION_PENDING := false
-    WriteLog("全新啟動：舊收尾／合成狀態已歸檔，新循環不承接舊失敗；保留各服完成紀錄")
+    WriteLog("全新啟動：舊領獎監測狀態已歸檔，新循環不承接舊失敗；保留各服完成紀錄")
     return true
 }
 
@@ -9110,10 +6811,10 @@ LoadRewardMonitorRuntimeState(logPath, defaultPos) {
         }
         previousParts := StrSplit(savedKey,"|"), currentParts := StrSplit(stateKey,"|")
         if previousParts.Length < 2 || currentParts.Length < 2 || previousParts[2] != currentParts[2] {
-            WriteLog("不同伺服器仍有未確認 pending，保留原持久紀錄並阻擋覆寫／合成", "ERROR")
+            WriteLog("不同伺服器仍有未確認 pending，保留原持久紀錄並阻擋覆寫與切服", "ERROR")
             return state
         }
-        ; Day rollover or log rotation during restart is not a new synthesis.
+        ; 同服重啟若跨日或日誌輪替，仍沿用原本待確認的領獎紀錄。
         state.key := savedKey
     }
 
@@ -9151,12 +6852,12 @@ SaveRewardMonitorRuntimeState(state) {
         if hasPending && !samePending {
             replaceCompleted := savedKey != state.key && CanReplaceCompletedRewardMonitorState()
             revokeUntrusted := savedKey = state.key && state.pendingReason = "" && state.taskAbandonCompletionHeld
-                && CS_RewardSynthesisStatus(savedKey,savedAt) = "none"
+                && IniReadSafe(CFG_FILE,REWARD_MONITOR_STATE_SECTION,"completion_recorded","") = "0"
             if !replaceCompleted && !revokeUntrusted
-                throw Error("已有不同 pending key/time；禁止覆寫可能已執行的合成身分")
+                throw Error("已有不同的領獎紀錄，禁止覆寫其他輪次的進度")
         }
         if !samePending {
-            ; Pending reason is the admission marker and is written LAST below.
+            ; 最後才寫入領獎原因，避免中途失敗留下不完整的待確認紀錄。
             IniWrite "", CFG_FILE, REWARD_MONITOR_STATE_SECTION, "pending_reason"
             IniWrite state.key, CFG_FILE, REWARD_MONITOR_STATE_SECTION, "state_key"
             IniWrite state.pendingAt, CFG_FILE, REWARD_MONITOR_STATE_SECTION, "pending_at"
@@ -9193,10 +6894,8 @@ ClearRewardMonitorRuntimeState(expectedKey := "", allowCompletedReset := false) 
 
     try {
         savedKey := Trim(IniReadSafe(CFG_FILE, REWARD_MONITOR_STATE_SECTION, "state_key", ""), " `t`r`n")
-        savedAt := IniReadSafe(CFG_FILE,REWARD_MONITOR_STATE_SECTION,"pending_at","")
-        if !allowCompletedReset && IniReadSafe(CFG_FILE,REWARD_MONITOR_STATE_SECTION,"completion_recorded","") = "1"
-            && CS_RewardAlreadySucceeded(savedKey,savedAt) {
-            WriteLog("拒絕一般清理撤銷已確認合成完成；僅明確 fresh 啟動可重設", "WARN")
+        if !allowCompletedReset && CanReplaceCompletedRewardMonitorState() {
+            WriteLog("拒絕一般清理撤銷已確認的收尾紀錄，僅全新啟動可重設", "WARN")
             return false
         }
         if (expectedKey != "" && savedKey != "" && savedKey != expectedKey) {
@@ -9556,20 +7255,18 @@ ShutdownGameLrmcOkww(relaunchForNextServer := false, stopTypeCode := "UNKNOWN", 
     else
         ForceStopManagedScreenRecording("手動/收尾關閉流程保底")
     UnmuteWutheringAudio("監測到結束，開始收尾")
-    WriteLog("開始關閉收尾目標程式：鳴潮、LRMCAI、OKWW")
-    ShowTip("🛑 正在關閉鳴潮/LRMCAI/OKWW...", 1500)
+    WriteLog("開始關閉收尾目標程式：鳴潮、LRMCAI")
+    ShowTip("🛑 正在關閉鳴潮/LRMCAI...", 1500)
 
     CloseExactProcessForSelfHealing("Client-Win64-Shipping.exe", "鳴潮遊戲")
     RawSleep(600)
     CloseExactProcessForSelfHealing("LRMCAI.exe", "LRMCAI")
     RawSleep(600)
-    CloseExactProcessForSelfHealing("ok-ww.exe", "OKWW")
-    CloseOkwwPythonProcesses()
 
     ; 停止監看計時器，避免後續流程再觸發
     try SetTimer(CrashWatcherTick, 0)
 
-    CloseManagedAhkForSelfHealing("開啟LRMC\.ahk|自動開啟OKWW\.ahk|聲骸合成\.ahk")
+    CloseManagedAhkForSelfHealing("開啟LRMC\.ahk")
 
     if MAIL_NOTIFY_ENABLED {
         mailResult := SendShutdownNotifyMail(stopType)
@@ -10229,7 +7926,6 @@ ReadCombinedConfigState() {
     global RUNTIME_DIAGNOSTICS_ERROR_KEEP_COUNT, RUNTIME_DIAGNOSTICS_VIDEO_PREVIEW_ENABLED
 
     state := {}
-    state.okwwPath := NormalizePath(IniReadSafe(CFG_FILE, "paths", "OKWW", ""))
     state.lrmcPath := NormalizePath(IniReadSafe(CFG_FILE, "paths", "LRMC", ""))
     state.wuPath := NormalizePath(IniReadSafe(CFG_FILE, "paths", "WUTHERING", ""))
     state.maintenanceEnabled := IniReadSafe(CFG_FILE,"game_maintenance","enabled","1") = "1"
@@ -10318,11 +8014,6 @@ ReadCombinedConfigState() {
         state.fallbackLogFile := Trim(REWARD_LOG_FILE, ' "')
 
     err := []
-    if (state.okwwPath = "")
-        err.Push("OKWW 路徑為空")
-    else if !FileExist(state.okwwPath)
-        err.Push("OKWW 路徑不存在")
-
     if (state.lrmcPath = "")
         err.Push("LRMCAI 路徑為空")
     else if !FileExist(state.lrmcPath)
@@ -10385,7 +8076,6 @@ ShowCombinedConfigSetupGui(cfgPath, section, state, reason := "") {
     g.AddText("w1080", "【說明】請分頁完成設定；三個程式路徑必須存在，儲存按鈕固定在視窗底部。")
 
     summary := "目前偵測值：`r`n"
-    summary .= "OKWW: " state.okwwPath "`r`n"
     summary .= "LRMCAI: " state.lrmcPath "`r`n"
     summary .= "鳴潮: " state.wuPath "`r`n"
     summary .= "smtp_host: " state.smtpHost "`r`n"
@@ -10432,10 +8122,6 @@ ShowCombinedConfigSetupGui(cfgPath, section, state, reason := "") {
     ; === 左欄開始 (使用 Section 建立錨點) ===
     ; ==========================================
     g.AddText("Section w500", "【基本路徑設定】")
-
-    g.AddText("xs y+12 w95", "OKWW")
-    edOkww := g.AddEdit("x+8 w345", state.okwwPath)
-    btnOkww := g.AddButton("x+8 w80", "瀏覽...")
 
     g.AddText("xs y+12 w95", "LRMCAI")
     edLrmc := g.AddEdit("x+8 w345", state.lrmcPath)
@@ -10616,10 +8302,10 @@ ShowCombinedConfigSetupGui(cfgPath, section, state, reason := "") {
     g.AddText("Section w950", "【版本更新日排程】")
     cbMaintenanceEnabled := g.AddCheckbox("xs y+12 w900", "自動查詢官方公告，版本更新日整天略過鋤地並寄信通知")
     cbMaintenanceEnabled.Value := state.maintenanceEnabled ? 1 : 0
-    g.AddText("xs y+12 w950 h50", "依基本路徑中的鳴潮入口自動辨識 Steam／官方版，不需手動選版本。支援 .exe、.lnk、Steam .url 和 steam://run/3513350。")
+    g.AddText("xs y+12 w950 h50", "Steam 版可選桌面的鳴潮 .url 或填 steam://run/3513350。官方版請選鳴潮捷徑（.lnk）或 launcher.exe。")
     txtMaintenanceProvider := g.AddText("xs y+12 w950 h90", "尚未執行來源偵測。重新偵測只讀取安裝資訊，不開遊戲、不發起下載。")
     btnMaintenanceProbe := g.AddButton("xs y+10 w180 h32", "重新偵測安裝來源")
-    g.AddText("xs y+14 w950 h95", "版本更新日以台灣時間 00:00–23:59 計算；整天不啟動遊戲、不自動更新、不消耗重啟次數，寄送略過通知。`n其他日期使用原廠遊戲入口；若仍要求更新／登入，停止並通知。Steam 自行排程的下載不受本程式控制。")
+    g.AddText("xs y+14 w950 h95", "版本更新日以台灣時間 00:00–23:59 計算；整天不啟動遊戲、不自動更新、不消耗重啟次數，寄送略過通知。`n其他日期透過 Steam 或庫洛啟動器啟動。啟動器要求更新或登入時會停止並通知。Steam 自行排程的下載不受本程式控制。")
 
     tabs.UseTab()
     ; === 底部按鈕區（永遠位於分頁外） ===
@@ -10636,7 +8322,6 @@ ShowCombinedConfigSetupGui(cfgPath, section, state, reason := "") {
         btnCancel: btnCancel,
         cfgPath: cfgPath,
         section: section,
-        edOkww: edOkww,
         edLrmc: edLrmc,
         edWu: edWu,
         cbMaintenanceEnabled: cbMaintenanceEnabled,
@@ -10689,7 +8374,6 @@ ShowCombinedConfigSetupGui(cfgPath, section, state, reason := "") {
         txtRuntimeDiagnosticsHint: txtRuntimeDiagnosticsHint
     }
 
-    btnOkww.OnEvent("Click", OnCombinedBrowseOkww)
     btnLrmc.OnEvent("Click", OnCombinedBrowseLrmc)
     btnWu.OnEvent("Click", OnCombinedBrowseWu)
     btnMaintenanceProbe.OnEvent("Click",(*) => GM_StartInstallProbe(__MAIL_SETUP))
@@ -10818,13 +8502,6 @@ ReflowCombinedSetupFooterButtons(width := 0, height := 0) {
     __MAIL_SETUP.btnCancel.Move(x2, y, cancelW, btnH)
 }
 
-OnCombinedBrowseOkww(*) {
-    global __MAIL_SETUP
-    p := FileSelect(, "", "選擇 OKWW 可執行檔或捷徑", "可執行檔或捷徑 (*.exe;*.lnk)")
-    if (p)
-        __MAIL_SETUP.edOkww.Value := p
-}
-
 OnCombinedBrowseLrmc(*) {
     global __MAIL_SETUP
     p := FileSelect(, "", "選擇 LRMCAI 可執行檔或捷徑", "可執行檔或捷徑 (*.exe;*.lnk)")
@@ -10878,7 +8555,6 @@ OnCombinedSetupSave(*) {
     global RUNTIME_DIAGNOSTICS_VIDEO_PREVIEW_ENABLED
     st := __MAIL_SETUP
 
-    okwwPath := NormalizePath(st.edOkww.Value)
     lrmcPath := NormalizePath(st.edLrmc.Value)
     wuPath := NormalizePath(st.edWu.Value)
     fallbackLogVal := NormalizePath(st.edFallbackLog.Value)
@@ -10929,10 +8605,6 @@ OnCombinedSetupSave(*) {
     runtimeDiagnosticsIntervalVal := ToIntRange(runtimeDiagnosticsIntervalText, 60, 60, 600)
     runtimeDiagnosticsKeepVal := ToIntRange(runtimeDiagnosticsKeepText, 30, 5, 200)
 
-    if (okwwPath = "" || !FileExist(okwwPath)) {
-        MsgBox "OKWW 路徑空白或不存在", "整合設定", "Iconx"
-        return
-    }
     if (lrmcPath = "" || !FileExist(lrmcPath)) {
         MsgBox "LRMCAI 路徑空白或不存在", "整合設定", "Iconx"
         return
@@ -11044,8 +8716,6 @@ OnCombinedSetupSave(*) {
         }
     }
 
-    IniWrite okwwPath, st.cfgPath, "paths", "OKWW"
-    IniWrite "1", st.cfgPath, "flags", "OKWW_remember"
     IniWrite lrmcPath, st.cfgPath, "paths", "LRMC"
     IniWrite "1", st.cfgPath, "flags", "LRMC_remember"
     IniWrite wuPath, st.cfgPath, "paths", "WUTHERING"
