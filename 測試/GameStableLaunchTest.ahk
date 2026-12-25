@@ -87,6 +87,10 @@ TestKuroPlay() {
         expectedClicks := InStr(",play,noWindow,denied,pause,","," scenario ",") ? 1 : 0
         GMTest_Assert(clicks = expectedClicks,"啟動器點擊次數錯誤：" scenario)
         GMTest_Assert(result.ok = (scenario = "play" || scenario = "appeared" || scenario = "pause"),"必須有已驗證的遊戲視窗：" scenario)
+        if scenario = "noWindow"
+            GMTest_Assert(InStr(result.detail,"已點擊進入遊戲"),"等待遊戲視窗逾時應說明已嘗試點擊")
+        if scenario = "unknown" || scenario = "different"
+            GMTest_Assert(InStr(result.detail,"未點擊"),"按鈕辨識逾時應和點擊後等待區分")
         if scenario = "pause"
             GMTest_Assert(samples = 4,"暫停前取樣不可沿用")
     }

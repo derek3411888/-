@@ -204,7 +204,14 @@ GMHost_PlayStableEntry(c,observed) {
     hooks := {CanAct:allowed,InspectWindow:GMHost_InspectLauncherWindow,
         PrepareWindow:(hwnd,pid) => PrepareVerifiedWindowForInput(hwnd,pid,"官方啟動器進入遊戲"),
         ClickPoint:(hwnd,x,y,pid) => ClickVerifiedWindowClientPoint(hwnd,x,y,pid,"官方啟動器進入遊戲",allowed)}
-    return observed.kind = "play" && GMU_ClickLauncherVerified(c.install,observed.target,observed,hooks)
+    ; 只記錄已通過兩次確認的按鈕與送出結果，不把帳號或整頁辨識內容寫入日誌。
+    if observed.kind != "play"
+        return false
+    clicked := GMU_ClickLauncherVerified(c.install,observed.target,observed,hooks)
+    WriteLog("庫洛啟動器 " observed.launcherVersion "：兩次確認進入遊戲按鈕，位置="
+        Round(observed.button.x) "," Round(observed.button.y)
+        (clicked ? "，已點擊一次，等待遊戲視窗" : "，安全檢查未通過，未確認點擊"))
+    return clicked
 }
 
 GMHost_StableStartupAlive(c) {
@@ -951,6 +958,23 @@ GMHost_KuroLayout(install,uiPath := "") {
     return GMU_DefaultKuroLayout(version)
 }
 
+; 使用同一張已驗證的畫面重讀右下角，不重抓螢幕，也不建立額外圖檔。
+; 裁切僅改變 OCR 的輸入範圍；座標加回偏移，再用原客戶區比例及唯一按鈕規則判定。
+GMHost_ReadKuroPlayRegion(frame,engine,identity) {
+    roi := identity.layout.button
+    left := Ceil(frame.width*roi.left), top := Ceil(frame.height*roi.top)
+    width := Floor(frame.width*roi.right)-left, height := Floor(frame.height*roi.bottom)-top
+    image := ImagePutEncodedBuffer({Buffer:frame,crop:[left,top,width,height]},"png")
+    raw := engine.ocr_from_binary(image,image.Size,0,true)
+    blocks := []
+    for block in raw {
+        if block.HasOwnProp("boxPoint") && block.boxPoint.Length >= 3
+            blocks.Push({text:block.text,left:left+block.boxPoint[1].x,top:top+block.boxPoint[1].y,
+                right:left+block.boxPoint[3].x,bottom:top+block.boxPoint[3].y})
+    }
+    return GMU_ClassifyLauncher(blocks,identity)
+}
+
 GMHost_ReadKuroObservation() {
     global GM_CONTROLLER
     c := GM_CONTROLLER, install := c.install, unknown := {phase:"unknown",observedAt:RC_UnixMs()}
@@ -997,9 +1021,6 @@ GMHost_ReadKuroObservation() {
             if FileExist(temp)
                 FileDelete(temp)
         }
-        after := GMHost_InspectLauncherWindow(target.hwnd)
-        if after.pid != target.pid || after.started != target.started || !after.identityVerified || !after.foregroundVerified
-            return unknown
         for block in rawBlocks {
             if block.HasOwnProp("boxPoint") && block.boxPoint.Length >= 3
                 blocks.Push({text:block.text,left:block.boxPoint[1].x,top:block.boxPoint[1].y,right:block.boxPoint[3].x,bottom:block.boxPoint[3].y})
@@ -1007,6 +1028,18 @@ GMHost_ReadKuroObservation() {
         identity := {key:target.pid ":" target.started ":" target.hwnd,provider:"kuro",verified:true,clientWidth:frame.width,clientHeight:frame.height,
             launcherVersion:layout.launcherVersion,layout:layout}
         classified := GMU_ClassifyLauncher(blocks,identity)
+        if GM_Value(classified,"retryPlayRegion",false) {
+            retry := GMHost_ReadKuroPlayRegion(frame,c.ocrEngine,identity)
+            if retry.kind = "play"
+                classified := retry
+        }
+        ; 任一辨識階段若換了程序、失焦或客戶區尺寸改變，捨棄整次樣本。
+        after := GMHost_InspectLauncherWindow(target.hwnd)
+        if !GMU_TargetMatchesLauncher(install,target,after) || !after.foregroundVerified
+            return unknown
+        WinGetClientPos(,,&currentW,&currentH,"ahk_id " target.hwnd)
+        if currentW != captureW || currentH != captureH
+            return unknown
         phase := InStr(",update,download,resume,play,confirm,launcher_update,launcher_restart,","," classified.kind ",",true) ? "unknown" : classified.kind
         if classified.kind = "play"
             phase := "update_ready"

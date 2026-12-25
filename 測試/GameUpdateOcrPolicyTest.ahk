@@ -78,6 +78,28 @@ TestObservedKuroPlayAlias() {
         verified:true,launcherVersion:"2.6.5.0",layout:GMU_DefaultKuroLayout("2.6.5.0")}
     button := {text:"進入游",left:1040,top:650,right:1160,bottom:690}
     GMTest_Assert(GMU_ClassifyLauncher([button],identity).kind = "play","MYTUF observed exact OCR alias identifies play")
+    ; 3.2.0.2 的三個實測文字框都來自同一個 1308×784 客戶區。保留原座標，檢查排除條件與中心換算。
+    current := {key:"verified-launcher",provider:"kuro",clientWidth:1308,clientHeight:784,
+        verified:true,launcherVersion:"3.2.0.2",layout:GMU_DefaultKuroLayout("3.2.0.2")}
+    for box in [[1084,676,1173,709],[1085,679,1173,708],[1084,679,1173,709]] {
+        observed := {text:"進入游",left:box[1],top:box[2],right:box[3],bottom:box[4]}
+        hit := GMU_ClassifyLauncher([observed],current)
+        GMTest_Assert(hit.kind = "play" && Abs(hit.button.x-1129) <= 1 && Abs(hit.button.y-693) <= 1,
+            "3.2.0.2 的右下角實測按鈕必須能辨識")
+    }
+    duplicate := GMU_ClassifyLauncher([observed,observed.Clone()],current)
+    GMTest_Assert(duplicate.kind = "unknown" && !GM_Value(duplicate,"retryPlayRegion",false),"多個候選不可點擊或另裁切")
+    empty := GMU_ClassifyLauncher([],current)
+    GMTest_Assert(GM_Value(empty,"retryPlayRegion",false),"全圖漏字才允許補讀按鈕區")
+    for action in ["更新","下載","確認","請登入","下載中 25%","25%"] {
+        other := observed.Clone(), other.text := action
+        result := GMU_ClassifyLauncher([other],current)
+        GMTest_Assert(!GM_Value(result,"retryPlayRegion",false) && result.kind != "play","不得誤點：" action)
+    }
+    observed.text := "進入游指南"
+    GMTest_Assert(GMU_ClassifyLauncher([observed],current).kind = "unknown","不接受不完整的前綴比對")
+    observed.text := "進入游", current.launcherVersion := "3.2.0.3", current.layout := GMU_DefaultKuroLayout("3.2.0.3")
+    GMTest_Assert(GMU_ClassifyLauncher([observed],current).kind = "unknown","未驗證版本不套用特殊辨識")
     identity.launcherVersion := "2.6.4.0", identity.layout := GMU_DefaultKuroLayout("2.6.4.0")
     GMTest_Assert(GMU_ClassifyLauncher([button],identity).kind = "unknown","alias cannot leak to untested launcher version")
     identity.launcherVersion := "2.6.5.0", identity.layout := GMU_DefaultKuroLayout("2.6.5.0")

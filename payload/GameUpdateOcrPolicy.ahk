@@ -97,7 +97,8 @@ GMU_ClassifyLauncher(blocks,identity) {
             }
             if RegExMatch(text,"^(磁[碟盘]空间不足|磁[碟盘]空間不足|insufficientdiskspace|notenoughdiskspace|下载失败|更新失败)")
                 return {kind:"error",button:0,percent:"",evidence:text,identityKey:result.identityKey}
-            if RegExMatch(text,"^(请登录|請登入|loginrequired|signintocontinue)")
+            ; 正規化會將「請」轉成「请」，登入提示需在補讀按鈕前攔下。
+            if RegExMatch(text,"^(请登录|请登入|请登錄|loginrequired|signintocontinue)")
                 return {kind:"login_required",button:0,percent:"",evidence:text,identityKey:result.identityKey}
         }
         if !GMU_BlockInRoi(block,identity,GM_Value(layout,"button",0))
@@ -108,9 +109,10 @@ GMU_ClassifyLauncher(blocks,identity) {
             : RegExMatch(actionText,"^(开始游戏|启动游戏|[進进]入游戏|startgame|play)$") ? "play"
             : RegExMatch(actionText,"^(继续|继续下载|resume)$") ? "resume"
             : RegExMatch(actionText,"^(确认|确定|confirm|ok)$") ? "confirm" : ""
-        ; MYTUF 實際 2.6.5.0 官方按鈕「進入遊戲」固定被讀成「進入游」。
-        ; 僅此完整誤讀、版本及已驗證按鈕 ROI；不接受前綴或模糊比對。
-        if kind = "" && identity.launcherVersion = "2.6.5.0" && RegExMatch(actionText,"^[進进]入游$")
+        ; MYTUF 的 2.6.5.0、3.2.0.2 均實測把「進入遊戲」讀成「進入游」。
+        ; 僅在已核對版本與右下按鈕區內接受這個完整誤讀，仍須通過唯一按鈕及兩次取樣。
+        if kind = "" && (identity.launcherVersion = "2.6.5.0" || identity.launcherVersion = "3.2.0.2")
+            && RegExMatch(actionText,"^[進进]入游$")
             kind := "play"
         if kind != ""
             buttons.Push({kind:kind,button:{x:(block.left+block.right)/2,y:(block.top+block.bottom)/2},evidence:text})
@@ -123,6 +125,9 @@ GMU_ClassifyLauncher(blocks,identity) {
     }
     if buttons.Length = 1 && stages.Length = 0 {
         result.kind := buttons[1].kind, result.button := buttons[1].button, result.evidence := buttons[1].evidence
+    } else if !buttons.Length && !stages.Length && identity.launcherVersion = "3.2.0.2" {
+        ; 僅在完整畫面沒有動作按鈕或下載進度時補讀；不能用裁切排除第二個候選來製造唯一命中。
+        result.retryPlayRegion := statusPercent = ""
     }
     return result
 }

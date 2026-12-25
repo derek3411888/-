@@ -81,8 +81,19 @@ GM_StableLaunch(install,hooks,timeoutMs := 30000) {
                 graceUsed := true, deadline := hooks.Now.Call()+120000
                 if hooks.HasOwnProp("ReportWaiting")
                     hooks.ReportWaiting.Call()
-            } else
-                return {ok:false,errorCode:"GAME_ENTRY_NO_WINDOW",detail:"原廠入口尚未產生可驗證視窗；啟動等待逾時，不重複啟動更新器"}
+            } else {
+                ; 未確認按鈕與已點擊後遊戲未就緒要分開回報，不能把兩者都當成需要更新。
+                detail := "Steam 啟動後仍未出現可驗證的遊戲視窗"
+                if install.provider = "kuro" {
+                    if played
+                        detail := "已點擊進入遊戲，等待可驗證的遊戲視窗逾時"
+                    else if IsSet(observed) && GM_Value(observed,"identityVerified",false)
+                        detail := "已找到庫洛啟動器 " observed.launcherVersion "，未能連續確認唯一的進入遊戲按鈕，未點擊"
+                    else
+                        detail := "未取得可辨識的庫洛啟動器畫面，未點擊"
+                }
+                return {ok:false,errorCode:"GAME_ENTRY_NO_WINDOW",detail:detail}
+            }
         }
         hooks.Wait.Call(250)
     }

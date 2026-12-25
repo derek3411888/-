@@ -157,8 +157,8 @@ global WUTHERING_STARTUP_WAIT_SEC := 45
 global WUTHERING_UPDATE_RECOVERY_WAIT_SEC := 300
 global WUTHERING_NO_WINDOW_TOLERANCE := 3
 global WUTHERING_NO_WINDOW_RESTART_SEC := 180
-global PAYLOAD_BUILD_VERSION := "5.43"
-global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.57"
+global PAYLOAD_BUILD_VERSION := "5.44"
+global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.58"
 global LAST_INPUT_ACTIVATION_FAILURE_CODE := ""
 global LAST_INPUT_ACTIVATION_FAILURE_DETAIL := ""
 global SERVER_SCHEDULE_ENABLED := false
@@ -4819,7 +4819,7 @@ ResolveWutheringPrimaryInputWindow(preferredHwnd := 0) {
 
 ; E) 取得並啟動鳴潮路徑（可記憶）
 EnsureWutheringRunning() {
-    WriteStep("啟動鳴潮", "使用原設定安裝的原廠遊戲入口；不自動操作更新器")
+    WriteStep("啟動鳴潮", "透過 Steam 或庫洛啟動器進入遊戲，不自動下載或更新")
     result := GM_StartLauncherFlow()
     WriteStepResult("啟動鳴潮", result.ok, result.detail)
     return result.ok
