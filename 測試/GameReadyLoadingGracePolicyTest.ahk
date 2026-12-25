@@ -29,7 +29,14 @@ AssertTrue(InStr(block, "loading_grace_ready") && InStr(block, "loading_grace_ti
     "載入寬限成功與逾時結果未細分")
 AssertTrue(!InStr(block, "ClickWuthering") && !InStr(block,"ForceActivateWindowForInput")
     && InStr(block,"io.Foreground() != hwnd") && InStr(block,"io.Confirm(obs)"),
-    "不應搶前景或使用中心盲點")
+    "不可使用強制切換或中心盲點")
+; 只有確認區服成功的啟動分支才能傳入原視窗與排程，不能套用到遠端登入備援。
+verifiedAt := InStr(source, "GM_ConfirmLoginSchedule(maintenanceScheduleToken)")
+focusAt := InStr(block, "io.TryRequestForeground(confirmedToken)")
+captureAt := InStr(block, "io.Observe(true)")
+AssertTrue(verifiedAt > 0 && InStr(source, "gameHwnd := loginDetected ? hwndLogin", false, verifiedAt)
+    && InStr(source, "WaitGameReadyAfterConnect(gameHwnd,,,", false, verifiedAt)
+    && focusAt > 0 && captureAt > focusAt, "確認區服、前景請求與重新辨識的交接順序錯誤")
 
 ; 新登入、慢載入和原已在主畫面都須先通過驗證，再由同一入口交接給 LRMCAI。
 readyAt := InStr(source, "`nGM_MarkReady()")

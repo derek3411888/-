@@ -143,7 +143,8 @@ class GameAccountLoginIo {
         return false
     }
     Observe(connect := false) {
-        obs := {candidate:0,accountDialog:false,capturedAt:this.Now(),width:0,height:0}
+        ; 只保存未通過的階段，不將頁面文字、帳號或畫面內容寫入診斷。
+        obs := {candidate:0,accountDialog:false,capturedAt:this.Now(),width:0,height:0,reason:"not_ready"}
         path := RuntimeFiles_NewImagePath("account_login")
         try {
             rect := this.Rect(this.hwnd)
@@ -153,8 +154,11 @@ class GameAccountLoginIo {
                     beforeTargets[entry.hwnd] := this.Rect(entry.hwnd)
             }
             if this.Intent() != "RUN" || this.Alive() != true
-                || !this.Unoccluded(rect,stack) || !this.Surface(rect).ok
                 return obs
+            if !this.Unoccluded(rect,stack) || !this.Surface(rect).ok {
+                obs.reason := "occluded"
+                return obs
+            }
             ; PrintWindow(main UnrealWindow) omits the owned KURO login dialog.
             ; Capture only the verified visible client, never PrintWindow the dialog.
             frame := this.Capture(rect)
@@ -165,7 +169,9 @@ class GameAccountLoginIo {
             obs.accountDialog := GL_IsAccountDialog(blocks)
             obs.candidate := connect ? GL_ConnectCandidate(blocks,frame.width,frame.height)
                 : GL_Classify(blocks,frame.width,frame.height)
+            obs.reason := "no_button"
             if IsObject(obs.candidate) {
+                obs.reason := "changed"
                 obs.targetHwnd := this.RootAt(rect.x+obs.candidate.x,rect.y+obs.candidate.y)
                 if !beforeTargets.Has(obs.targetHwnd) {
                     obs.candidate := 0
@@ -179,6 +185,8 @@ class GameAccountLoginIo {
                 obs.targetY := rect.y+obs.candidate.y-target.y
                 if !this.Unoccluded(rect,this.VisibleStack()) || !this.Surface(rect).ok || !this.FinalGuard(obs,false)
                     obs.candidate := 0
+                else
+                    obs.reason := ""
             }
         } finally {
             try FileDelete(path)
@@ -259,6 +267,24 @@ class GameConnectIo extends GameAccountLoginIo {
         return super.Intent()
     }
     Foreground() => DllCall("GetForegroundWindow","Ptr")
+    foregroundRequested := false
+    RequestForeground() => DllCall("user32\SetForegroundWindow","Ptr",this.hwnd,"Int")
+    TryRequestForeground(confirmedToken) {
+        ; 只對原本的遊戲程序提出一次一般前景請求。不點標題列、不發快捷鍵；
+        ; 若 Windows 拒絕，仍可在原等待期限內由使用者自行切回。
+        priorCritical := Critical("On")
+        try {
+            if this.foregroundRequested || this.sent || this.generation >= 0
+                || confirmedToken = "" || confirmedToken != this.token || confirmedToken != GM_LoginScheduleToken()
+                || this.Intent() != "RUN" || this.Alive() != true || !this.InputQuiescent()
+                || GetWutheringGameHwnd() != this.hwnd || WinGetPID("ahk_id " this.hwnd) != this.pid
+                || !this.SurfaceAllowed(this.hwnd) || this.Foreground() = this.hwnd
+                return false
+            this.foregroundRequested := true
+            this.RequestForeground()
+            return true
+        } finally Critical(priorCritical)
+    }
     FinalGuard(obs,requireDay := true) {
         global GM_CONTROLLER
         return !this.sent && this.Foreground() = this.hwnd && this.token = GM_LoginScheduleToken()

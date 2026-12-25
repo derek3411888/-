@@ -89,8 +89,15 @@ class ConnectFixture extends GameConnectIo {
     RootAt(x,y) => 12
     SurfaceAllowed(hwnd) => hwnd = 12
     VisibleStack() => [{hwnd:12,rect:this.Rect(12)}]
-    InputQuiescent() => true
+    busy := false
+    InputQuiescent() => !this.busy
     MoveMouse(x,y) => 0
+    requests := 0
+    RequestForeground() {
+        ; 刻意不改 active，確保 API 接受請求也不能當成已取得前景。
+        this.requests++
+        return true
+    }
     ClickMouse(x,y) {
         global testClicks
         testClicks++
@@ -99,6 +106,23 @@ class ConnectFixture extends GameConnectIo {
 TestRuntime() {
     global CURRENT_SERVER_TARGET,correctServer,GM_CONTROLLER
     GM_CONTROLLER.managed := false
+    ; 測試正式請求守門，所有視窗、程序及實際切換都以替身代替。
+    for issue in ["正常","已在前景","失效排程","遠端恢復","暫停","停止","已送出","不同視窗","不同程序","輸入忙碌"] {
+        ResetFixture(), io := ConnectFixture(), io.active := 99
+        switch issue {
+            case "已在前景": io.active := 12
+            case "失效排程": io.token := "失效排程"
+            case "遠端恢復": io.generation := 7
+            case "暫停": testState := "PAUSE"
+            case "停止": testState := "STOP"
+            case "已送出": io.sent := true
+            case "不同視窗": testHwnd := 13
+            case "不同程序": testPid := 43
+            case "輸入忙碌": io.busy := true
+        }
+        io.TryRequestForeground(io.token), io.TryRequestForeground(io.token)
+        GMTest_Assert(io.requests = (issue = "正常" ? 1 : 0) && testClicks = 0,"切前景安全限制：" issue)
+    }
     for fault in ["失焦","過期","暫停","停止","錯服","命令","排程","正常"] {
         ResetFixture(), io := ConnectFixture(), correctServer := true
         switch fault {

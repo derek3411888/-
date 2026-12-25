@@ -68,6 +68,25 @@ TestHooks() {
     TestFailure({ok:false,phase:"connect_cancelled"})
     GMTest_Assert(HOOK_FIXTURE.closed = 1,"交接期間不可封口")
     __RESTART_IN_PROGRESS := false
+    ; 模擬 MYTUF 已確認 HMT，遊戲仍在背景。即使 Windows 先回報成功，也不能跳過前景與重新取樣。
+    for mode in ["focus_ok","focus_denied","focus_late","focus_stale"] {
+        cancelMode := mode, fakeTime := 0, captures := 0, confirmCalls := 0
+        HOOK_FIXTURE.requests := 0, HOOK_FIXTURE.observations := 0
+        result := WaitGameReadyAfterConnect(12,150,-1,mode = "focus_stale" ? "舊輪次" : GM_LoginScheduleToken())
+        expected := mode = "focus_ok" || mode = "focus_late"
+        GMTest_Assert(HOOK_FIXTURE.requests = (mode = "focus_stale" ? 0 : 1),"每輪只可請求一次前景：" mode)
+        GMTest_Assert(result.ok = expected && confirmCalls = (expected ? 1 : 0),"只有實際切回且重新辨識後可點擊：" mode)
+        GMTest_Assert(HOOK_FIXTURE.observations = (expected ? 1 : 0),"遊戲在背景時不得擷取連接按鈕：" mode)
+        if !expected
+            GMTest_Assert(result.phase = "connect_background","未取得前景時應保留遊戲")
+    }
+    ; 重播已確認區服後的等待。失焦時不可擷取，遮擋與按鈕辨識失敗也不可混成同一原因。
+    for mode in ["background","occluded","no_button"] {
+        cancelMode := mode, fakeTime := 0, captures := 0, confirmCalls := 0, HOOK_FIXTURE.observations := 0
+        result := WaitGameReadyAfterConnect(12)
+        GMTest_Assert(result.phase = "connect_" mode && !result.ok && confirmCalls = 0, "連接逾時原因：" mode)
+        GMTest_Assert((HOOK_FIXTURE.observations > 0) = (mode != "background"), "背景禁止可見畫面取樣")
+    }
     ; 模擬第一次覆核途中暫停，恢復後必須重新辨識；已消耗機會或換服不能補點。
     for mode in ["resume","spent","switch"] {
         cancelMode := mode, fakeTime := 0, captures := 0, confirmCalls := 0
@@ -146,7 +165,8 @@ MonotonicTickMs() => fakeTime
 Sleep(ms) {
     global localWaits,fakeTime
     localWaits++, fakeTime += ms
-    GMTest_Assert(cancelMode = "local" || cancelMode = "resume" || cancelMode = "spent" || cancelMode = "switch","不得進入無限軟暫停")
+    GMTest_Assert((InStr(",local,resume,spent,switch,background,occluded,no_button,","," cancelMode ",") || InStr(cancelMode,"focus_") = 1)
+        && fakeTime < 100000,"不得進入無限軟暫停")
 }
 RawSleep(ms) {
     global fakeTime
@@ -163,7 +183,8 @@ RC_IsPaused() => cancelMode = "resume" && confirmCalls = 1 && localWaits = pause
 GM_BeforeConnect() => true
 GM_LoginScheduleToken() => "1|" GMHost_ScheduleKey(GM_CONTROLLER)
 GMHost_ScheduleKey(c) => cancelMode = "switch" && confirmCalls ? "換服" : "原服"
-IsLoginScreenByOcr(args*) => true
+; 先前的背景 OCR 可能取不到畫面。既有區服證據應足以進入前景請求階段。
+IsLoginScreenByOcr(args*) => InStr(cancelMode,"focus_") != 1
 WriteStep(args*) => 0
 WriteStepResult(args*) => 0
 ShowTip(msg,args*) => HOOK_FIXTURE.tip := msg
@@ -176,8 +197,30 @@ class GameConnectIo {
     __New(hwnd) => this.sent := false
     Intent() => RC_IsPaused() ? "PAUSE" : "RUN"
     Alive() => true
-    Foreground() => 12
-    Observe(args*) => {candidate:{}}
+    Foreground() {
+        if InStr(cancelMode,"focus_") = 1 {
+            if cancelMode = "focus_ok" && HOOK_FIXTURE.requests
+                return 12
+            if cancelMode = "focus_late" && HOOK_FIXTURE.requests && fakeTime >= 10000
+                return 12
+            return 99
+        }
+        return cancelMode = "background" ? 99 : 12
+    }
+    foregroundRequested := false
+    TryRequestForeground(token) {
+        if token != GM_LoginScheduleToken() || this.generation >= 0
+            return false
+        this.foregroundRequested := true
+        HOOK_FIXTURE.requests++
+        return true
+    }
+    Observe(args*) {
+        HOOK_FIXTURE.observations++
+        if cancelMode = "occluded" || cancelMode = "no_button"
+            return {candidate:0,reason:cancelMode}
+        return {candidate:{}}
+    }
     Confirm(args*) {
         global confirmCalls, pauseAt
         confirmCalls++
@@ -202,7 +245,7 @@ ImagePutBuffer(args*) {
         HOOK_FIXTURE.current := false
     return ReadyFrame()
 }
-IsValidImagePutSearchHit(args*) => cancelMode = "local" || cancelMode = "second_sample" || (cancelMode = "resume" && confirmCalls = 2)
+IsValidImagePutSearchHit(args*) => (InStr(cancelMode,"focus_") = 1 && confirmCalls = 1) || cancelMode = "local" || cancelMode = "second_sample" || (cancelMode = "resume" && confirmCalls = 2)
 $waitCode
 $connectCode
 $actual

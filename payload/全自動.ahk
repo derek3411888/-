@@ -157,8 +157,8 @@ global WUTHERING_STARTUP_WAIT_SEC := 45
 global WUTHERING_UPDATE_RECOVERY_WAIT_SEC := 300
 global WUTHERING_NO_WINDOW_TOLERANCE := 3
 global WUTHERING_NO_WINDOW_RESTART_SEC := 180
-global PAYLOAD_BUILD_VERSION := "5.44"
-global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.58"
+global PAYLOAD_BUILD_VERSION := "5.45"
+global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.59"
 global LAST_INPUT_ACTIVATION_FAILURE_CODE := ""
 global LAST_INPUT_ACTIVATION_FAILURE_DETAIL := ""
 global SERVER_SCHEDULE_ENABLED := false
@@ -2645,8 +2645,9 @@ if (loginDetected) {
 
 }
 ; 原已在主畫面只做穩定驗證；未知狀態不授權連接。
-gameHwnd := GetWutheringGameHwnd()
-gameReadyResult := loginDetected ? WaitGameReadyAfterConnect(gameHwnd)
+; 前景請求只能沿用剛通過排程驗證的視窗與當時的識別，不將授權帶給重建的視窗。
+gameHwnd := loginDetected ? hwndLogin : GetWutheringGameHwnd()
+gameReadyResult := loginDetected ? WaitGameReadyAfterConnect(gameHwnd,,,CURRENT_SERVER_TARGET != "" ? maintenanceScheduleToken : "")
     : {ok:WaitEscMenuOCR(gameHwnd,90),phase:"initial"}
 if !gameReadyResult.ok && GM_GAME_MAINTENANCE_HIT {
     gameReadyResult := GM_WaitForMaintenanceRecovery()
@@ -2663,7 +2664,14 @@ if !gameReadyResult.ok && InStr(gameReadyResult.phase,"connect_") = 1 {
     if REMOTE_STOP_IN_PROGRESS || EXITING_FROM_TRAY || __RESTART_IN_PROGRESS || __NEXTSERVER_RESTART || __CLEAN_FINAL_EXIT_REQUESTED
         || REMOTE_SERVER_SWITCH_PENDING || REMOTE_UPDATE_RESTART_NONCE || RC_IsPaused()
         return
-    notice := "本輪已停止，保留遊戲：" gameReadyResult.phase "。請確認遊戲前景、區服及唯一連接按鈕，排除問題後手動重新啟動腳本。"
+    switch gameReadyResult.phase {
+        case "connect_background": cause := "遊戲未取得前景"
+        case "connect_occluded": cause := "遊戲畫面被遮擋或無法確認"
+        case "connect_no_button": cause := "未辨識到唯一的連接按鈕"
+        case "connect_changed": cause := "辨識期間視窗或畫面已改變"
+        default: cause := "連接條件未通過"
+    }
+    notice := "本輪已停止，保留遊戲：" cause "（" gameReadyResult.phase "）。請排除問題後手動重新啟動腳本。"
     WriteStep("鳴潮連接",notice,"WARN")
     ShowTip(notice,30000)
     return
@@ -4474,12 +4482,12 @@ WaitEscMenuOCR(hwnd, timeoutSec := 120, generationNonce := -1) {
     return false
 }
 
-; 只在遊戲本來就在前景時辨識連接；送出後只觀察主畫面，不再做任何補點。
-WaitGameReadyAfterConnect(hwnd, loadingGraceSec := 150, generationNonce := -1) {
+; 只有啟動時已確認區服的登入頁可請求前景；遠端恢復仍僅等待，不代替使用者切換視窗。
+WaitGameReadyAfterConnect(hwnd, loadingGraceSec := 150, generationNonce := -1, confirmedToken := "") {
     global GM_GAME_MAINTENANCE_HIT, GM_CONTROLLER, __SOFT_PAUSE_TOTAL_MS
     schedule := GMHost_ScheduleKey(GM_CONTROLLER)
     deadline := PauseAwareTickMs()+70000
-    io := 0
+    io := 0, waitReason := "unconfirmed"
     while PauseAwareTickMs() < deadline {
         if generationNonce >= 0 && !IsRemoteHookGenerationCurrent("RUN",generationNonce)
             return {ok:false,phase:"superseded"}
@@ -4492,7 +4500,9 @@ WaitGameReadyAfterConnect(hwnd, loadingGraceSec := 150, generationNonce := -1) {
             return {ok:false,phase:"maintenance"}
         if !hwnd || GetWutheringGameHwnd() != hwnd
             break
-        if !IsLoginScreenByOcr(hwnd)
+        ; 已確認區服時，不以背景截圖能否重讀登入關鍵字決定是否切回前景。
+        ; 真正點擊仍須在前景重新 OCR、重驗區服，並對照第二張按鈕畫面。
+        if (generationNonce >= 0 || confirmedToken = "") && !IsLoginScreenByOcr(hwnd)
             continue
         try {
             if !IsObject(io) {
@@ -4510,17 +4520,30 @@ WaitGameReadyAfterConnect(hwnd, loadingGraceSec := 150, generationNonce := -1) {
                 return {ok:false,phase:"connect_cancelled"}
             if generationNonce < 0
                 io.token := token
-            ; 前景由使用者掌握；只等候，不呼叫啟用視窗或標題列點擊。
             if io.Foreground() != hwnd {
+                ; 不以 Windows 的回傳值認定已切換；下一輪重新核對視窗、前景及最新畫面。
+                if generationNonce < 0 && confirmedToken != "" && !io.foregroundRequested
+                    && io.TryRequestForeground(confirmedToken)
+                    WriteLog("鳴潮連接：已確認區服，已向 Windows 請求切回遊戲前景一次。")
+                else if waitReason != "background"
+                    WriteLog("鳴潮連接：等待遊戲取得前景，不在背景點擊。")
+                waitReason := "background"
                 continue
             }
+            if waitReason = "background"
+                WriteLog("鳴潮連接：已確認遊戲回到前景，重新辨識按鈕與區服。")
             ; 平日暫停未必變更維護版本，另比對軟暫停累計時間，涵蓋覆核途中已恢復的情況。
             pausedMs := __SOFT_PAUSE_TOTAL_MS
             allowed := GM_BeforeConnect()
             if allowed {
                 obs := io.Observe(true)
-                if !IsObject(obs.candidate)
+                if !IsObject(obs.candidate) {
+                    reason := obs.HasOwnProp("reason") ? obs.reason : "no_button"
+                    if waitReason != reason
+                        WriteLog("鳴潮連接：尚未取得可安全點擊的按鈕，原因=" reason)
+                    waitReason := reason
                     continue
+                }
             }
             if !allowed || !io.Confirm(obs) {
                 if generationNonce < 0 && !io.sent && (RC_IsPaused() || pausedMs != __SOFT_PAUSE_TOTAL_MS)
@@ -4544,8 +4567,9 @@ WaitGameReadyAfterConnect(hwnd, loadingGraceSec := 150, generationNonce := -1) {
     }
     if !GameReadyGenerationValid(generationNonce)
         return {ok:false,phase:"superseded"}
+    ; 前景、遮擋和 OCR 是不同的等待條件。逾時後保留遊戲，不盲點也不自動重啟。
     if IsObject(io) && !io.sent
-        return {ok:false,phase:"connect_unconfirmed"}
+        return {ok:false,phase:"connect_" waitReason}
     if GM_GAME_MAINTENANCE_HIT
         return {ok:false,phase:"maintenance"}
     hwnd := GetWutheringGameHwnd()

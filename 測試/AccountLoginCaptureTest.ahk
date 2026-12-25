@@ -58,6 +58,9 @@ TestOwnedCapture() {
     GMTest_Assert(io.HasVisibleOwnedDialog(),"obstructed modal still claims the account flow")
     blocked := io.Observe()
     GMTest_Assert(!IsObject(blocked.candidate) && captureKind = "","foreign overlay BETWEEN sample points prevents full-client screenshot")
+    ; 與連接按鈕文字不符分開回報，畫面受遮擋時仍不得送進 OCR。
+    blockedConnect := io.Observe(true)
+    GMTest_Assert(blockedConnect.reason = "occluded" && captureKind = "", "連接階段須區分畫面受遮擋")
     io.overlay := false, sampleDay := 2
     observedNextDay := io.Observe()
     GMTest_Assert(IsObject(observedNextDay.candidate) && !io.FinalGuard(observedNextDay),"observation remains possible across midnight; input still awaits day recheck")
