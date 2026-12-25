@@ -66,14 +66,18 @@ class GameAccountLoginIo {
         }
         return stack
     }
-    Unoccluded(rect,stack) {
+    Unoccluded(rect,stack,&blocker := 0) {
+        ; 僅記下第一個會擋住客戶區的視窗，不讀取其他程式的標題或畫面。
+        blocker := 0
         for entry in stack {
             if entry.hwnd = this.hwnd
                 return true
             r := entry.rect
             if r.x < rect.x+rect.w && r.x+r.w > rect.x && r.y < rect.y+rect.h && r.y+r.h > rect.y
-                && !this.SurfaceAllowed(entry.hwnd)
+                && !this.SurfaceAllowed(entry.hwnd) {
+                blocker := entry
                 return false
+            }
         }
         return false
     }
@@ -155,8 +159,16 @@ class GameAccountLoginIo {
             }
             if this.Intent() != "RUN" || this.Alive() != true
                 return obs
-            if !this.Unoccluded(rect,stack) || !this.Surface(rect).ok {
+            if !this.Unoccluded(rect,stack,&blocker) {
                 obs.reason := "occluded"
+                obs.detail := IsObject(blocker)
+                    ? "上層視窗重疊 hwnd=" blocker.hwnd " 大小=" blocker.rect.w "x" blocker.rect.h
+                    : "可見視窗清單找不到原遊戲視窗"
+                return obs
+            }
+            if !this.Surface(rect).ok {
+                obs.reason := "occluded"
+                obs.detail := "遊戲客戶區尺寸或取樣點的視窗歸屬未通過"
                 return obs
             }
             ; PrintWindow(main UnrealWindow) omits the owned KURO login dialog.

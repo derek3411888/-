@@ -157,8 +157,8 @@ global WUTHERING_STARTUP_WAIT_SEC := 45
 global WUTHERING_UPDATE_RECOVERY_WAIT_SEC := 300
 global WUTHERING_NO_WINDOW_TOLERANCE := 3
 global WUTHERING_NO_WINDOW_RESTART_SEC := 180
-global PAYLOAD_BUILD_VERSION := "5.45"
-global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.59"
+global PAYLOAD_BUILD_VERSION := "5.46"
+global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.60"
 global LAST_INPUT_ACTIVATION_FAILURE_CODE := ""
 global LAST_INPUT_ACTIVATION_FAILURE_DETAIL := ""
 global SERVER_SCHEDULE_ENABLED := false
@@ -4123,14 +4123,6 @@ DetectWutheringAndExit(&loginDetected := false) {
         if GM_GameMaintenanceProbe(hwnd,true)
             return "maintenance"
 
-        if MonotonicTickMs() >= nextReadyCheck {
-            if WaitEscMenuOCR(hwnd,2)
-                return "ready"
-            if GM_GAME_MAINTENANCE_HIT
-                return "maintenance"
-            nextReadyCheck := MonotonicTickMs()+10000
-        }
-
         ; 首先用模板檢測叉叉按鈕（不涉及 OCR，更快速）
         closeIconPath := A_ScriptDir "\0510.png"
         if FileExist(closeIconPath) {
@@ -4233,6 +4225,19 @@ DetectWutheringAndExit(&loginDetected := false) {
             continue
         }
 
+
+        ; 登入與更新證據優先。僅在未見登入介面時沿用本次影格判斷是否已在遊戲內；
+        ; 命中只代表可走既有主畫面分支，仍須由呼叫端完成雙樣本驗證。
+        if !foundLoginBtn && !foundLoginUI && !foundUpdate && MonotonicTickMs() >= nextReadyCheck {
+            nextReadyCheck := MonotonicTickMs()+10000
+            try {
+                probeFrame := loginFrame.width = 1280 && loginFrame.height = 720
+                    ? loginFrame : ImagePutBuffer({Buffer:loginFrame,scale:[1280,720]})
+                probeArea := probeFrame.Crop(780,580,500,140)
+                if IsValidImagePutSearchHit(probeArea.ImageSearch(A_ScriptDir "\icon_main.png",100),probeArea)
+                    return "ready"
+            }
+        }
 
         ; ✅ 優化：檢測到登入按鈕相關文字，且超過最小等待時間（30秒）才判定為登入畫面
         if (foundLoginBtn && MonotonicTickMs() >= earlyExitDeadline) {
@@ -4485,25 +4490,31 @@ WaitEscMenuOCR(hwnd, timeoutSec := 120, generationNonce := -1) {
 ; 只有啟動時已確認區服的登入頁可請求前景；遠端恢復仍僅等待，不代替使用者切換視窗。
 WaitGameReadyAfterConnect(hwnd, loadingGraceSec := 150, generationNonce := -1, confirmedToken := "") {
     global GM_GAME_MAINTENANCE_HIT, GM_CONTROLLER, __SOFT_PAUSE_TOTAL_MS
+    global TOOLTIP_UNTIL_TICK
     schedule := GMHost_ScheduleKey(GM_CONTROLLER)
     deadline := PauseAwareTickMs()+70000
     io := 0, waitReason := "unconfirmed"
     while PauseAwareTickMs() < deadline {
         if generationNonce >= 0 && !IsRemoteHookGenerationCurrent("RUN",generationNonce)
             return {ok:false,phase:"superseded"}
-        ready := WaitEscMenuOCR(hwnd,2,generationNonce)
-        if !GameReadyGenerationValid(generationNonce)
-            return {ok:false,phase:"superseded"}
-        if ready
-            return {ok:true,phase:"initial_ready"}
+        ; 等待前景或按鈕時只短暫讓出執行權，不反覆做兩秒主畫面驗證或產生失敗提示。
+        if A_Index > 1 {
+            GameReadyInterval(400,generationNonce)
+            if !GameReadyGenerationValid(generationNonce)
+                return {ok:false,phase:"superseded"}
+        }
         if GM_GAME_MAINTENANCE_HIT
             return {ok:false,phase:"maintenance"}
         if !hwnd || GetWutheringGameHwnd() != hwnd
             break
         ; 已確認區服時，不以背景截圖能否重讀登入關鍵字決定是否切回前景。
         ; 真正點擊仍須在前景重新 OCR、重驗區服，並對照第二張按鈕畫面。
-        if (generationNonce >= 0 || confirmedToken = "") && !IsLoginScreenByOcr(hwnd)
+        if (generationNonce >= 0 || confirmedToken = "") && !IsLoginScreenByOcr(hwnd) {
+            ; 遠端異地登入備援可能已直接回到遊戲內，此時沒有連接頁可操作。
+            if generationNonce >= 0 && !IsObject(io) && WaitEscMenuOCR(hwnd,2,generationNonce)
+                return {ok:true,phase:"initial_ready"}
             continue
+        }
         try {
             if !IsObject(io) {
                 io := GameConnectIo(hwnd)
@@ -4536,11 +4547,16 @@ WaitGameReadyAfterConnect(hwnd, loadingGraceSec := 150, generationNonce := -1, c
             pausedMs := __SOFT_PAUSE_TOTAL_MS
             allowed := GM_BeforeConnect()
             if allowed {
+                ; 切服成功的 STEP 提示即使只佔畫面中央，也會擋住全視窗取樣。先收起本腳本的提示，
+                ; 再重新列舉視窗。其他視窗、彈窗或新出現的遮擋仍由原守門攔下。
+                if TOOLTIP_UNTIL_TICK
+                    ClearTipIfMatched(TOOLTIP_UNTIL_TICK)
                 obs := io.Observe(true)
                 if !IsObject(obs.candidate) {
                     reason := obs.HasOwnProp("reason") ? obs.reason : "no_button"
                     if waitReason != reason
-                        WriteLog("鳴潮連接：尚未取得可安全點擊的按鈕，原因=" reason)
+                        WriteLog("鳴潮連接：尚未取得可安全點擊的按鈕，原因=" reason
+                            (obs.HasOwnProp("detail") ? "，" obs.detail : ""))
                     waitReason := reason
                     continue
                 }
@@ -4568,7 +4584,7 @@ WaitGameReadyAfterConnect(hwnd, loadingGraceSec := 150, generationNonce := -1, c
     if !GameReadyGenerationValid(generationNonce)
         return {ok:false,phase:"superseded"}
     ; 前景、遮擋和 OCR 是不同的等待條件。逾時後保留遊戲，不盲點也不自動重啟。
-    if IsObject(io) && !io.sent
+    if !IsObject(io) || !io.sent
         return {ok:false,phase:"connect_" waitReason}
     if GM_GAME_MAINTENANCE_HIT
         return {ok:false,phase:"maintenance"}

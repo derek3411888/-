@@ -61,6 +61,8 @@ TestOwnedCapture() {
     ; 與連接按鈕文字不符分開回報，畫面受遮擋時仍不得送進 OCR。
     blockedConnect := io.Observe(true)
     GMTest_Assert(blockedConnect.reason = "occluded" && captureKind = "", "連接階段須區分畫面受遮擋")
+    GMTest_Assert(InStr(blockedConnect.detail,"hwnd=77") && InStr(blockedConnect.detail,"100x50"),
+        "實際遮擋須指出重疊視窗和大小，不得將所有提示框排除")
     io.overlay := false, sampleDay := 2
     observedNextDay := io.Observe()
     GMTest_Assert(IsObject(observedNextDay.candidate) && !io.FinalGuard(observedNextDay),"observation remains possible across midnight; input still awaits day recheck")

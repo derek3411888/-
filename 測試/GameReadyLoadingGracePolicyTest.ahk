@@ -48,5 +48,13 @@ AssertTrue(InStr(handoff, "開啟LRMC.ahk") && !RegExMatch(handoff, "im)^\s*Run(
     "主畫面就緒後只能交接給 LRMCAI")
 AssertTrue(!RegExMatch(source, "i)聲骸合成|synthesis|\bCS_"), "主流程仍啟動或依賴聲骸合成")
 
+; 已確認登入頁不能拿「尚未進入遊戲」當成反覆失敗，也不能在沒點擊時就進入載入寬限。
+detectAt := InStr(source, "`nDetectWutheringAndExit(&loginDetected := false)")
+detectEnd := InStr(source, "`nWutheringUpdateProcessAlive(handle) {", false, detectAt)
+detect := SubStr(source,detectAt,detectEnd-detectAt)
+AssertTrue(detectAt > 0 && !InStr(detect,"WaitEscMenuOCR("), "登入檢查不應提前呼叫主畫面驗證")
+AssertTrue(InStr(block,"WaitEscMenuOCR(hwnd,50,generationNonce)") > InStr(block,"io.Confirm(obs)"),
+    "實體連接後才進入正式主畫面驗證")
+
 FileAppend("Game-ready loading grace policy tests passed`n", "*")
 ExitApp 0

@@ -24,6 +24,7 @@ global __REWARD_MONITOR_ACTIVE := false, __REWARD_MONITOR_COMPLETION_PENDING := 
 global HOOK_FIXTURE := {aux:0,ui:0,current:true,f9:0,readiness:0,resume:0,ready:false}, TIMERS := [], LRMC_PRESENT := false
 global GM_GAME_MAINTENANCE_HIT := false, fakeTime := 0, captures := 0, cancelMode := "", localWaits := 0
 global confirmCalls := 0, graceEntered := false, GM_CONTROLLER := {}
+global TOOLTIP_UNTIL_TICK := 0
 global REMOTE_STOP_IN_PROGRESS := false, EXITING_FROM_TRAY := false, __RESTART_IN_PROGRESS := false
 global REMOTE_SERVER_SWITCH_PENDING := false, REMOTE_UPDATE_RESTART_NONCE := 0, pauseAt := -1
 global __NEXTSERVER_RESTART := false, __CLEAN_FINAL_EXIT_REQUESTED := false, __SOFT_PAUSE_TOTAL_MS := 0
@@ -58,7 +59,7 @@ TestHooks() {
     HOOK_FIXTURE.backup := true, HOOK_FIXTURE.ready := false
     RemoteRunResumeHookTick(123)
     GMTest_Assert(HOOK_FIXTURE.nonce = 123 && HOOK_FIXTURE.resume = 1,"異地備援須等待同世代連接就緒")
-    global fakeTime,captures,cancelMode,localWaits,confirmCalls,graceEntered
+    global fakeTime,captures,cancelMode,localWaits,confirmCalls,graceEntered,TOOLTIP_UNTIL_TICK
     ; 實際啟動失敗分支須封口並明示處理方式；禁止落入正常啟動。
     HOOK_FIXTURE.closed := 0, HOOK_FIXTURE.tip := ""
     TestFailure({ok:false,phase:"connect_guard"})
@@ -72,8 +73,11 @@ TestHooks() {
     for mode in ["focus_ok","focus_denied","focus_late","focus_stale"] {
         cancelMode := mode, fakeTime := 0, captures := 0, confirmCalls := 0
         HOOK_FIXTURE.requests := 0, HOOK_FIXTURE.observations := 0
+        ; 模擬切服成功後滑鼠旁仍有 STEP 提示，連接送出前禁止啟動主畫面驗證。
+        TOOLTIP_UNTIL_TICK := 5000
         result := WaitGameReadyAfterConnect(12,150,-1,mode = "focus_stale" ? "舊輪次" : GM_LoginScheduleToken())
         expected := mode = "focus_ok" || mode = "focus_late"
+        GMTest_Assert(captures = (expected ? 2 : 0), "送出連接後才允許兩次主畫面驗證：" mode)
         GMTest_Assert(HOOK_FIXTURE.requests = (mode = "focus_stale" ? 0 : 1),"每輪只可請求一次前景：" mode)
         GMTest_Assert(result.ok = expected && confirmCalls = (expected ? 1 : 0),"只有實際切回且重新辨識後可點擊：" mode)
         GMTest_Assert(HOOK_FIXTURE.observations = (expected ? 1 : 0),"遊戲在背景時不得擷取連接按鈕：" mode)
@@ -97,7 +101,8 @@ TestHooks() {
     for mode in ["pause","stop","new_run","second_sample","after_click","grace","local"] {
         cancelMode := mode, fakeTime := 0, captures := 0, localWaits := 0, HOOK_FIXTURE.current := true
         confirmCalls := 0, graceEntered := false
-        result := WaitGameReadyAfterConnect(12,150,mode = "local" ? -1 : 123)
+        ; 原已在遊戲主畫面、未出現登入頁時，由獨立的主畫面驗證入口處理。
+        result := mode = "local" ? {ok:WaitEscMenuOCR(12,2)} : WaitGameReadyAfterConnect(12,150,123)
         GMTest_Assert(confirmCalls = ((mode = "after_click" || mode = "grace") ? 1 : 0),"確認送出次數：" mode)
         GMTest_Assert(graceEntered = (mode = "grace"),"確認只在寬限案例進入寬限：" mode)
         if mode = "local"
@@ -184,9 +189,18 @@ GM_BeforeConnect() => true
 GM_LoginScheduleToken() => "1|" GMHost_ScheduleKey(GM_CONTROLLER)
 GMHost_ScheduleKey(c) => cancelMode = "switch" && confirmCalls ? "換服" : "原服"
 ; 先前的背景 OCR 可能取不到畫面。既有區服證據應足以進入前景請求階段。
-IsLoginScreenByOcr(args*) => InStr(cancelMode,"focus_") != 1
+IsLoginScreenByOcr(args*) => !InStr(",pause,stop,new_run,second_sample,","," cancelMode ",") && InStr(cancelMode,"focus_") != 1
 WriteStep(args*) => 0
-WriteStepResult(args*) => 0
+; 正式模板查找每次結束會顯示 STEP 提示，模擬它正好落在遊戲客戶區。
+WriteStepResult(args*) {
+    global TOOLTIP_UNTIL_TICK
+    TOOLTIP_UNTIL_TICK := fakeTime + 5000
+}
+ClearTipIfMatched(tick) {
+    global TOOLTIP_UNTIL_TICK
+    if tick = TOOLTIP_UNTIL_TICK
+        TOOLTIP_UNTIL_TICK := 0
+}
 ShowTip(msg,args*) => HOOK_FIXTURE.tip := msg
 HookWinExist(args*) => 12
 GetWutheringWindowIdentity(hwnd,&pid,&cls,&note) {
@@ -216,6 +230,7 @@ class GameConnectIo {
         return true
     }
     Observe(args*) {
+        GMTest_Assert(!TOOLTIP_UNTIL_TICK, "連接辨識前必須先移除腳本自己的 STEP 提示")
         HOOK_FIXTURE.observations++
         if cancelMode = "occluded" || cancelMode = "no_button"
             return {candidate:0,reason:cancelMode}
@@ -223,6 +238,7 @@ class GameConnectIo {
     }
     Confirm(args*) {
         global confirmCalls, pauseAt
+        GMTest_Assert(captures = 0, "已在連接頁時，送出前不應探測主畫面")
         confirmCalls++
         if confirmCalls = 1 && (cancelMode = "resume" || cancelMode = "spent" || cancelMode = "switch") {
             this.sent := cancelMode = "spent"
