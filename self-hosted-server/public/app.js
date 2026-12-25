@@ -30,7 +30,8 @@ const state = {
   codexSupportRefreshInFlight: false,
   settingsSaving: false,
   settingsSaveStatus: null,
-  commandSending: false,
+  commandSending: new Map(),
+  commandTimer: 0,
 };
 
 const SUPPORTED_SERVERS = ["America", "Europe", "Asia", "HMT(HK,MO,TW)", "SEA"];
@@ -958,12 +959,122 @@ function refreshSnapshot(device = state.details?.device) {
   snapshot.onerror = () => { snapshot.hidden = true; $("snapshotEmpty").hidden = false; setText("snapshotMeta", "尚無快照"); };
 }
 
+// 按鈕與送出前共用同一份判斷。開始僅能解除暫停，停止則可優先取代尚未完成的其他命令。
+function flowControls() {
+  const uid = state.selectedUid;
+  const device = uid && state.details?.device?.uid === uid ? state.details.device : null;
+  const migrationMode = state.migration?.mode;
+  const enabled = Boolean(device) && ["primary", "shadow", "fallback"].includes(migrationMode)
+    && !state.migration.writesFrozen;
+  const firestore = ["shadow", "fallback"].includes(migrationMode);
+  const forwarded = firestore && device ? device.firestore_command : null;
+  const latest = forwarded?.nonce ? {
+    command: forwarded.command, nonce: forwarded.nonce, ack_result: forwarded.lastAckResult,
+    ack_detail: forwarded.lastAckDetail, acked_at: forwarded.lastAckAt,
+    status: Number(forwarded.lastAckNonce) === Number(forwarded.nonce) && forwarded.lastAckState === forwarded.command
+      ? "ACKED" : "PENDING",
+  } : device?.last_command;
+  const sent = state.commandSending.get(uid);
+  const remoteNonce = Number(device?.pending_nonce || (forwarded?.pending ? forwarded.nonce : 0));
+  // POST 成功後，較早開始的查詢可能才回來。收到同一筆或更新的編號之前保持等待，避免連點。
+  const local = sent && (!sent.nonce || sent.nonce > Math.max(remoteNonce, Number(latest?.nonce || 0)));
+  if (sent?.nonce && !local) state.commandSending.delete(uid);
+  // 受理回覆可能先於狀態更新到達。等新心跳確認後再開放下一次操作，避免重複切換。
+  const waiting = latest?.status === "ACKED" && ["APPLIED", "ACCEPTED"].includes(latest.ack_result)
+    && ["RUN", "PAUSE"].includes(latest.command) && latest.command !== device.state
+    && new Date(latest.acked_at).valueOf() > new Date(device.last_seen).valueOf();
+  const pending = local ? sent : remoteNonce ? {
+    command: device.pending_command || forwarded?.command, nonce: remoteNonce,
+    at: device.pending_created_at || forwarded?.updatedAt,
+  } : waiting && device.online ? { command: latest.command, nonce: latest.nonce, at: latest.acked_at, accepted: true } : null;
+  const stopped = latest?.command === "STOP" && latest.status === "ACKED" && latest.ack_result === "APPLIED"
+    && (!device.online || new Date(latest.acked_at).valueOf() >= new Date(device.last_seen).valueOf());
+  const online = Boolean(device?.online) && !stopped && ["RUN", "PAUSE"].includes(device.state);
+  const ready = enabled && online && !pending;
+  return { device, enabled, online, pending, latest, firestore, stopped,
+    RUN: ready && device.state === "PAUSE",
+    PAUSE: ready && device.state === "RUN",
+    STOP: enabled && (online || Boolean(pending)) && pending?.command !== "STOP",
+    RESTART_UPDATE: ready && supportsRemoteRestart(device),
+  };
+}
+
+function renderCommandControls() {
+  const controls = flowControls();
+  const { device, enabled, online, pending, latest, firestore, stopped } = controls;
+  $("runButton").disabled = !controls.RUN;
+  $("pauseButton").disabled = !controls.PAUSE;
+  $("stopButton").disabled = !controls.STOP;
+  $("restartButton").disabled = !controls.RESTART_UPDATE;
+  $("restartButton").title = !online ? "裝置離線，沒有命令接收端"
+    : !supportsRemoteRestart(device) ? "執行端尚未回報安全重新啟動能力，請先更新 Payload"
+    : "完整關閉鋤地流程，經正式啟動器更新後恢復；不重開 Windows";
+
+  const notice = (text, tone = "muted") => {
+    setText("commandStatus", text);
+    $("commandStatus").className = "notice " + tone;
+  };
+  clearTimeout(state.commandTimer);
+  if (!device) {
+    notice(state.selectedUid ? "正在讀取裝置狀態…" : "請先選擇電腦。");
+  } else if (!enabled) {
+    notice("目前控制來源已暫停寫入。", "warning");
+  } else if (pending) {
+    const label = commandLabel(pending.command);
+    const slow = pending.at && Date.now() - new Date(pending.at).valueOf() >= 30_000;
+    const progress = pending.accepted ? "已受理，等待腳本回報新狀態。" : "已送出，等待裝置回應。";
+    notice(!pending.nonce ? "正在送出「" + label + "」…" :
+      label + " #" + pending.nonce + (slow ? " 尚未收到新狀態，請檢查裝置連線。" : " " + progress), "warning");
+    // 即時通知斷線時只重讀狀態，不重送命令；離開此裝置就取消舊的輪詢。
+    if (pending.nonce) state.commandTimer = setTimeout(pollCommandStatus, slow ? 10000 : 2000);
+  } else if (!online) {
+    notice((stopped ? "腳本已停止。" : "裝置離線。") + "請先在電腦上開啟腳本。");
+  } else if (latest?.status === "ACKED") {
+    const label = commandLabel(latest.command) + " #" + latest.nonce;
+    if (latest.command === "RESTART_UPDATE" && latest.ack_result === "ACCEPTED") {
+      notice(label + "｜" + restartScheduledText(), "warning");
+    } else if (!["APPLIED", "ACCEPTED"].includes(latest.ack_result)) {
+      notice(label + "｜" + (latest.ack_detail || latest.ack_result || "裝置未確認操作結果"), "danger");
+    } else if (!["PAUSE", "RUN", "STOP"].includes(latest.command)) {
+      notice(label + "｜" + (latest.ack_detail || latest.ack_result), latest.ack_result === "APPLIED" ? "ok" : "warning");
+    } else {
+      notice(device.state === "PAUSE" ? "腳本已暫停，按「開始」繼續。" : "腳本執行中。", "ok");
+    }
+  } else if (latest) {
+    notice(commandLabel(latest.command) + " #" + latest.nonce + "｜" + latest.status);
+  } else if (firestore) {
+    notice("此頁會經由 Firestore 安全轉送並等待 ACK。");
+  } else {
+    notice(device.state === "PAUSE" ? "腳本已暫停，按「開始」繼續。" : "按「暫停」可稍後繼續，按「停止」會完整關閉。");
+  }
+  return controls;
+}
+
+async function pollCommandStatus() {
+  const uid = state.selectedUid;
+  try {
+    await refresh({ includeDevices: false, includePerformance: false, reloadSettings: false });
+  } catch {
+    if (uid !== state.selectedUid || !flowControls().pending) return;
+    clearTimeout(state.commandTimer);
+    setText("commandStatus", "暫時無法取得裝置回覆，正在重試連線…");
+    state.commandTimer = setTimeout(pollCommandStatus, 5000);
+  }
+}
+
 function renderDetails({ reloadSnapshot = false, reloadSettings = true } = {}) {
   renderGameMaintenance();
   const wrapper = state.details;
-  const device = wrapper?.device;
+  const { device, enabled: controlEnabled, pending, online, stopped } = renderCommandControls();
   if (!device) {
-    setText("deviceTitle", "尚未選擇裝置");
+    for (const id of ["switchButton", "completeButton"]) $(id).disabled = true;
+    setText("flowBadge", "等待裝置");
+    $("flowBadge").className = "badge muted";
+    setText("flowServer", "尚無流程資料");
+    for (const id of ["flowStep", "switchProgress", "serverProgress", "selfHealingStatus", "deviceMeta"]) setText(id, "");
+    $("snapshotImage").hidden = true;
+    $("snapshotEmpty").hidden = false;
+    setText("deviceTitle", state.selectedUid ? "正在讀取裝置…" : "尚未選擇裝置");
     setText("deviceSummary", "無資料");
     renderPerformance();
     return;
@@ -978,61 +1089,21 @@ function renderDetails({ reloadSnapshot = false, reloadSettings = true } = {}) {
     : status.lastServerSwitchCompletedAt
       ? `上次切換完成：${status.lastServerSwitchCompletedName || "未命名"}｜${formatTime(status.lastServerSwitchCompletedAt)}${status.lastServerSwitchMailResult ? `｜通知 ${status.lastServerSwitchMailResult}` : ""}`
       : "");
-  setText("flowBadge", device.online ? device.state : "離線");
-  $("flowBadge").className = `badge ${device.online ? (device.state === "PAUSE" ? "warning" : "ok") : "muted"}`;
+  setText("flowBadge", online ? (device.state === "PAUSE" ? "已暫停" : "執行中") : stopped ? "已停止" : "離線");
+  $("flowBadge").className = `badge ${online ? (device.state === "PAUSE" ? "warning" : "ok") : "muted"}`;
   $("deviceMeta").textContent = JSON.stringify({ uid: device.uid, online: device.online, state: device.state, lastSeen: device.last_seen, status }, null, 2);
 
-  const migrationMode = state.migration?.mode ?? "shadow";
-  const firestoreControl = ["shadow", "fallback"].includes(migrationMode);
-  const controlEnabled = ["primary", "shadow", "fallback"].includes(migrationMode)
-    && !Boolean(state.migration?.writesFrozen);
-  const forwardedCommand = firestoreControl && device.firestore_command && typeof device.firestore_command === "object"
-    ? device.firestore_command : null;
-  const pendingNonce = Number(device.pending_nonce || (forwardedCommand?.pending ? forwardedCommand.nonce : 0)) || 0;
-  const pendingCommand = device.pending_command || forwardedCommand?.command || "";
-  const pendingAt = device.pending_created_at || (forwardedCommand?.updatedAt ? new Date(forwardedCommand.updatedAt).toISOString() : "");
-  for (const id of ["pauseButton", "runButton"]) $(id).disabled = !controlEnabled || Boolean(pendingNonce) || Boolean(state.commandSending);
-  $("runButton").disabled ||= !device.online;
-  const restartSupported = supportsRemoteRestart(device);
-  $("restartButton").disabled = !controlEnabled || !device.online || !restartSupported || Boolean(pendingNonce) || Boolean(state.commandSending);
-  $("restartButton").title = !restartSupported ? "執行端尚未回報安全重新啟動能力，請先更新 Payload"
-    : !device.online ? "裝置離線，沒有命令接收端" : "完整關閉鋤地流程，經正式啟動器更新後恢復；不重開 Windows";
-  // STOP 可依伺服器契約優先取代尚未套用的非 STOP 命令。
-  $("stopButton").disabled = !controlEnabled;
   const serverList = Array.isArray(status.serverScheduleList)
     ? status.serverScheduleList
     : String(status.serverScheduleList || "").split(/[\n,;|]+/).map((item) => item.trim()).filter(Boolean);
   $("serverSelect").replaceChildren(new Option("無設定", ""));
   serverList.forEach((name, index) => $("serverSelect").append(new Option(`${index + 1}. ${name}`, JSON.stringify({ index: index + 1, name }))));
-  $("switchButton").disabled = !controlEnabled || serverList.length < 2 || Boolean(pendingNonce);
-  $("completeButton").disabled = !controlEnabled || !serverList.length || Boolean(pendingNonce);
+  $("switchButton").disabled = !controlEnabled || serverList.length < 2 || Boolean(pending);
+  $("completeButton").disabled = !controlEnabled || !serverList.length || Boolean(pending);
   const completedServers = Array.isArray(status.serverCompletedList) ? status.serverCompletedList : [];
   setText("serverProgress", status.serverCycleKey
     ? `${status.serverCycleKey}｜已完成 ${completedServers.length}/${serverList.length || 0}${completedServers.length ? `｜${completedServers.join("、")}` : ""}`
     : "尚未收到今日伺服器進度。");
-  if (pendingNonce) {
-    const unanswered = pendingAt && Date.now() - new Date(pendingAt).valueOf() >= 30_000;
-    setText("commandStatus", unanswered
-      ? `未回應：${commandLabel(pendingCommand)}（nonce=${pendingNonce}）。命令仍安全保留，裝置上線後會繼續套用。`
-      : `已送出 ${commandLabel(pendingCommand)}（nonce=${pendingNonce}），等待裝置 ACK…`);
-    $("commandStatus").className = `notice ${unanswered ? "warning" : ""}`;
-  } else if (firestoreControl && Number(forwardedCommand?.nonce) > 0) {
-    const acked = Number(forwardedCommand.lastAckNonce) >= Number(forwardedCommand.nonce)
-      && String(forwardedCommand.lastAckState || "").toUpperCase() === String(forwardedCommand.command || "").toUpperCase();
-    const scheduled = acked && forwardedCommand.command === "RESTART_UPDATE" && forwardedCommand.lastAckResult === "ACCEPTED";
-    setText("commandStatus", `${commandLabel(forwardedCommand.command)} #${forwardedCommand.nonce}｜${scheduled ? restartScheduledText() : acked ? "ACKED" : "已轉送"}${forwardedCommand.lastAckResult ? `｜${forwardedCommand.lastAckResult}` : ""}`);
-    $("commandStatus").className = `notice ${scheduled ? "warning" : acked ? "ok" : "muted"}`;
-  } else if (device.last_command) {
-    const scheduled = device.last_command.status === "ACKED" && device.last_command.command === "RESTART_UPDATE" && device.last_command.ack_result === "ACCEPTED";
-    setText("commandStatus", `${commandLabel(device.last_command.command)} #${device.last_command.nonce}｜${scheduled ? restartScheduledText() : device.last_command.status}${device.last_command.ack_result ? `｜${device.last_command.ack_result}` : ""}`);
-    $("commandStatus").className = `notice ${scheduled ? "warning" : device.last_command.status === "ACKED" ? "ok" : "muted"}`;
-  } else {
-    setText("commandStatus", controlEnabled
-      ? (firestoreControl ? "尚未送出命令；此頁會經由 Firestore 安全轉送並等待 ACK。" : "尚未送出命令。")
-      : "目前控制來源暫停寫入，請稍後重新整理。");
-    $("commandStatus").className = "notice muted";
-  }
-
   if (reloadSnapshot) refreshSnapshot(device);
 
   const healing = status.selfHealing || {};
@@ -1234,20 +1305,27 @@ async function refresh(options = {}) {
   try {
     const previousUid = state.selectedUid;
     if (requested.includeDevices) {
-      const payload = await api("/api/v1/devices");
+      const payload = await api("/api/v1/devices", { signal: AbortSignal.timeout(15000) });
       state.devices = payload.devices || [];
       state.migration = payload.migration || {};
       renderDevices();
       syncCodexLogDeviceOptions(false);
     }
     const selectedChanged = previousUid !== state.selectedUid;
-    if (selectedChanged) state.performance = null;
+    if (selectedChanged || !state.selectedUid) {
+      state.details = null;
+      state.performance = null;
+      renderDetails();
+    }
     if (state.selectedUid) {
-      const encoded = encodeURIComponent(state.selectedUid);
-      const requests = [api(`/api/v1/devices/${encoded}`)];
+      const uid = state.selectedUid;
+      const encoded = encodeURIComponent(uid);
+      const requests = [api(`/api/v1/devices/${encoded}`, { signal: AbortSignal.timeout(15000) })];
       if (requested.includePerformance) requests.push(api(`/api/v1/devices/${encoded}/performance?range=${encodeURIComponent(state.performanceRange)}`));
       const results = await Promise.all(requests);
       const details = results[0];
+      // 選取裝置可能在網路等待期間改變，舊電腦的狀態不得套到新選項。
+      if (uid !== state.selectedUid || details?.device?.uid !== uid) return;
       let resultIndex = 1;
       const performance = requested.includePerformance ? results[resultIndex++] : null;
       state.details = details;
@@ -1282,33 +1360,45 @@ function scheduleSelectedRefresh(includeRecordings = false) {
 }
 
 async function sendCommand(command, extras = {}) {
-  if (!state.selectedUid) return;
+  const controls = flowControls();
+  const { device, pending, online } = controls;
   if (!["RUN", "PAUSE", "STOP", "SWITCH_SERVER", "COMPLETE_SERVER", "RESTART_UPDATE"].includes(command)) throw new Error("命令無效");
-  if (state.commandSending && command !== "STOP") return;
-  const device = state.details?.device?.uid === state.selectedUid ? state.details.device : selectedDevice();
-  const pendingNonce = Number(device?.pending_nonce || (device?.firestore_command?.pending ? device.firestore_command.nonce : 0)) || 0;
-  if (pendingNonce && command !== "STOP") throw new Error("上一筆命令尚未 ACK，不能覆蓋；仍可使用關閉腳本");
-  if (command === "RESTART_UPDATE") {
-    if (!supportsRemoteRestart(device)) throw new Error("執行端尚未回報安全重新啟動能力，請先更新 Payload");
-    if (!device?.online) throw new Error("裝置離線，沒有命令接收端");
-  }
-  if (command === "RUN" && !device?.online) throw new Error("裝置離線，請先在本機啟動");
-  const uid = state.selectedUid;
-  const requestId = crypto.randomUUID();
-  state.commandSending = requestId;
+  if (!device || !controls.enabled) throw new Error("目前無法控制這台電腦，請重新讀取狀態。");
+  if (pending && command !== "STOP") throw new Error("上一筆命令尚未回應，仍可優先停止。");
+  if (command === "STOP" && pending?.command === "STOP") return;
+  if (command === "RESTART_UPDATE" && !supportsRemoteRestart(device)) throw new Error("執行端尚未回報安全重新啟動能力，請先更新 Payload");
+  if (!online && ["RUN", "PAUSE", "STOP", "RESTART_UPDATE"].includes(command) && !(pending && command === "STOP")) throw new Error("裝置離線，請先在電腦上開啟腳本。");
+  if (command === "RUN" && !controls.RUN) throw new Error("只有已暫停的腳本可以繼續。");
+  if (command === "PAUSE" && !controls.PAUSE) throw new Error("只有執行中的腳本可以暫停。");
+
+  // 每台電腦各自追蹤請求，停止可取代其他命令。較早的回應不能解除新命令的鎖定。
+  const uid = device.uid;
+  const requestId = crypto.randomUUID ? crypto.randomUUID() : crypto.getRandomValues(new Uint32Array(4)).join("-");
+  const sent = { command, requestId, at: Date.now() };
+  state.commandSending.set(uid, sent);
+  renderCommandControls();
   try {
     const row = await api(`/api/v1/devices/${encodeURIComponent(uid)}/commands`, {
-      method: "POST", body: { ...extras, command, idempotencyKey: requestId },
+      method: "POST", signal: AbortSignal.timeout(15000), body: { ...extras, command, idempotencyKey: requestId },
     });
-    toast(`已送出 ${command === "RESTART_UPDATE" ? "重新啟動並更新（尚未完成）" : command}（nonce=${row.nonce}）`);
-    await refresh();
-  } finally {
-    if (state.commandSending === requestId) state.commandSending = false;
+    if (state.commandSending.get(uid) !== sent) return;
+    sent.nonce = Number(row?.nonce);
+    if (!sent.nonce) throw new Error("未收到命令編號，請重新讀取裝置狀態。");
+  } catch (error) {
+    if (state.commandSending.get(uid) !== sent) return;
+    state.commandSending.delete(uid);
+    if (uid !== state.selectedUid) return;
+    renderCommandControls();
+    scheduleFullRefresh();
+    throw error;
   }
+  if (uid !== state.selectedUid) return;
+  renderCommandControls();
+  await pollCommandStatus();
 }
 
 function commandLabel(command) {
-  return command === "RESTART_UPDATE" ? "重新啟動並更新鋤地流程" : command;
+  return { RUN: "開始", PAUSE: "暫停", STOP: "停止", RESTART_UPDATE: "重新啟動並更新鋤地流程" }[command] || command;
 }
 
 function restartScheduledText() {
@@ -1510,12 +1600,22 @@ function bindEvents() {
     localStorage.setItem("wuthering.performanceRange", state.performanceRange);
     refresh({ includeDevices: false, includeRecordings: false, includePerformance: true, reloadSettings: false }).catch((error) => toast(error.message));
   });
-  deviceSelect.addEventListener("change", async () => { await stopLive(); state.selectedUid = deviceSelect.value; state.performance = null; localStorage.setItem("wuthering.selectedUid", state.selectedUid); await refresh({ reloadSnapshot: true, admin: state.activeTab === "settings" }); });
+  deviceSelect.addEventListener("change", async () => {
+    // 先讓直播釋放原裝置的租約，立即切換選取狀態並鎖住控制，直到新裝置回覆。
+    const closing = stopLive();
+    state.selectedUid = deviceSelect.value;
+    state.details = null;
+    state.performance = null;
+    localStorage.setItem("wuthering.selectedUid", state.selectedUid);
+    renderDetails();
+    await closing;
+    await refresh({ reloadSnapshot: true, admin: state.activeTab === "settings" }).catch((error) => toast(error.message));
+  });
   $("refreshButton").addEventListener("click", () => refresh({ reloadSnapshot: true, admin: state.activeTab === "settings" }).catch((error) => toast(error.message)));
   $("pauseButton").addEventListener("click", () => sendCommand("PAUSE").catch((error) => toast(error.message)));
   $("runButton").addEventListener("click", () => sendCommand("RUN").catch((error) => toast(error.message)));
-  $("restartButton").addEventListener("click", () => { if (confirm("確定要完整關閉選取裝置的鋤地腳本／遊戲／OKWW／LRMCAI，再由正式啟動器檢查更新並恢復流程？不會重新啟動 Windows。")) sendCommand("RESTART_UPDATE").catch((error) => toast(error.message)); });
-  $("stopButton").addEventListener("click", () => { if (confirm("確定要遠端完整關閉腳本？")) sendCommand("STOP").catch((error) => toast(error.message)); });
+  $("restartButton").addEventListener("click", () => { if (confirm("確定要完整關閉選取裝置的鋤地腳本／遊戲／LRMCAI，再由正式啟動器檢查更新並恢復流程？不會重新啟動 Windows。")) sendCommand("RESTART_UPDATE").catch((error) => toast(error.message)); });
+  $("stopButton").addEventListener("click", () => { if (confirm("確定要停止這台電腦的腳本、遊戲和 LRMCAI？停止後須在電腦上重新開啟腳本。")) sendCommand("STOP").catch((error) => toast(error.message)); });
   $("switchButton").addEventListener("click", () => { const value = $("serverSelect").value; if (!value) return; const target = JSON.parse(value); sendCommand("SWITCH_SERVER", { serverIndex: target.index, serverName: target.name }).catch((error) => toast(error.message)); });
   $("completeButton").addEventListener("click", () => { const value = $("serverSelect").value; if (!value) return; const target = JSON.parse(value); if (confirm(`把 ${target.name} 標記為今天已完成？`)) sendCommand("COMPLETE_SERVER", { serverIndex: target.index, serverName: target.name }).catch((error) => toast(error.message)); });
   $("settingsForm").addEventListener("submit", async (event) => {
@@ -1569,7 +1669,7 @@ function bindEvents() {
   });
   window.addEventListener("beforeunload", () => {
     clearInterval(state.liveTimer); clearTimeout(state.liveRetryTimer); clearInterval(state.periodicTimer);
-    clearTimeout(state.refreshTimer); clearTimeout(state.selectedRefreshTimer);
+    clearTimeout(state.refreshTimer); clearTimeout(state.selectedRefreshTimer); clearTimeout(state.commandTimer);
     stopCodexSupportPolling();
   });
 }

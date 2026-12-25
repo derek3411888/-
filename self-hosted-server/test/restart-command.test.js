@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync, readdirSync } from "node:fs";
 import vm from "node:vm";
-import { forwardCommandWithFirestoreCas, firestoreCommandState } from "../src/firestore-command.js";
+import { forwardCommandWithFirestoreCas, firestoreCommandState, assertFlowCommand } from "../src/firestore-command.js";
 import { HttpError, boundedText, integer } from "../src/utils.js";
 
 const now = Date.now();
@@ -84,7 +84,7 @@ function centralHarness(deviceOverrides = {}, { mode = "primary", firestore = nu
     if (sql.startsWith("UPDATE devices")) { device.command_nonce = params[1]; return {}; }
     throw new Error(`Unexpected SQL: ${sql}`);
   } };
-  const context = vm.createContext({ HttpError, boundedText, integer, Date, commandPayload: () => ({}),
+  const context = vm.createContext({ HttpError, boundedText, integer, Date, assertFlowCommand, commandPayload: () => ({}),
     withTransaction: (fn) => fn(client), migrationMode: async () => mode,
     saveFirestoreCommand: async (_uid, command, _payload, key) => firestore.send(command, key),
     scheduleFirestoreCommandSync: () => {},
@@ -92,6 +92,23 @@ function centralHarness(deviceOverrides = {}, { mode = "primary", firestore = nu
   vm.runInContext(source.slice(start, end), context);
   return { rows, send: (command, idempotencyKey = "request-1") => context.sendCommand("PC", { command, idempotencyKey }) };
 }
+
+// 指令必須以鎖定後的最新裝置狀態為準，網頁停在舊畫面也不能重送啟動或暫停。
+test("only a live paused script can resume, and only a running script can pause", async () => {
+  for (const mode of ["primary", "shadow", "fallback"]) {
+    for (const [state, command] of [["RUN", "PAUSE"], ["PAUSE", "RUN"]]) {
+      const setup = (status, stamp = now) => centralHarness({ state: status, last_seen: new Date(stamp).toISOString() },
+        { mode, firestore: firestoreHarness({ status, lastHeartbeat: stamp }) });
+      const ready = setup(state);
+      assert.equal((await ready.send(command)).nonce, 8);
+      assert.equal((await ready.send(command)).nonce, 8);
+      await assert.rejects(setup(command).send(command), { code: "COMMAND_STATE_CHANGED" });
+      await assert.rejects(setup("OFFLINE").send(command), { code: "DEVICE_OFFLINE" });
+      await assert.rejects(setup(state, now - 301000).send(command), { code: "DEVICE_OFFLINE" });
+      await assert.rejects(setup("OFFLINE").send("STOP"), { code: "DEVICE_OFFLINE" });
+    }
+  }
+});
 
 test("central primary transaction supports restart with idempotency, pending guard and priority STOP", async () => {
   const harness = centralHarness();

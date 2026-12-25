@@ -120,7 +120,10 @@ button:disabled { opacity: .48; cursor: not-allowed; }
 #btnRestart::before, #restartButton::before { content: "↻"; font-size: 18px; line-height: 1; }
 .row, .button-row, .inline { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
 .row.buttons, .button-row { margin: 18px 0; }
-.row.buttons, .control-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.row.buttons { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+/* 主要操作固定在同一列，手機上仍保留 44px 高度，避免狀態更新時按鈕換位。 */
+.control-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.control-actions button { padding-inline: 6px; }
 .control-actions button, .row.buttons button { min-height: 44px; }
 input:not([type="checkbox"]), select, textarea { width: 100%; min-width: 0; min-height: 40px; border: 1px solid #c9c9d2; border-radius: 9px; padding: 9px 11px; color: var(--ink); background: #fff; }
 input[type="checkbox"] { width: 17px; height: 17px; margin: 0; accent-color: var(--accent); flex: 0 0 auto; }

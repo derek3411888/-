@@ -32,7 +32,7 @@ const COMMAND_HISTORY_LIMIT = 30;
 const SETTINGS_SCHEMA_VERSION = 1;
 const SUPPORTED_SERVERS = ["America", "Europe", "Asia", "HMT(HK,MO,TW)", "SEA"];
 const MAX_REMOTE_SERVERS = SUPPORTED_SERVERS.length;
-const WEB_BUILD = "p5.42-l5.56-s1.0.91-company2";
+const WEB_BUILD = "pages-20261225-1";
 const CODEX_SUPPORT_DOC_ID = "__codex_support";
 const COMPANY_CODEX_ENABLED = false;
 const CODEX_SUPPORT_ACTION = "QUEUE_MESSAGE_V1";
@@ -995,7 +995,10 @@ function isClientOnline(data, nowMs = Date.now()) {
   if (!data) return false;
   const status = normalizeStatus(readField(data, "status", "UNKNOWN"));
   const heartbeat = toMillis(readField(data, "lastHeartbeat", 0));
-  return status !== "OFFLINE" && status !== "STOP" && heartbeat > 0 && nowMs - heartbeat <= OFFLINE_THRESHOLD_MS;
+  if (data.companyBridge && (data.online !== true || data.companyBridge.enabled !== true ||
+      !Number.isFinite(data.companyBridge.heartbeatAt) || nowMs - data.companyBridge.heartbeatAt > 150000)) return false;
+  return (status === "RUN" || status === "PAUSE") && heartbeat > 0
+    && heartbeat <= nowMs + 30000 && nowMs - heartbeat <= OFFLINE_THRESHOLD_MS;
 }
 
 function supportsRemoteRestart(data) {
@@ -1801,11 +1804,34 @@ function renderServerSwitch() {
   serverSwitchHint.textContent = `設定順序：${ordered}。預設選取目前伺服器的下一個，也可指定其他目標。`;
 }
 
+// 顯示、點擊和 Firestore 交易都重新核對同一台裝置。橋接尚未收件時，唯一的請求欄位不可被覆蓋。
+function pageFlow(data) {
+  const status = normalizeStatus(readField(data, "status", ""));
+  const bridge = data?.companyBridge;
+  const pending = toInteger(data?.nonce, 0) > toInteger(data?.lastAckNonce, 0);
+  const waiting = bridge && data.companyRequest?.id && data.companyRequest.id !== data.companyReceipt?.id;
+  let reason = "";
+  const bridgeDown = bridge && (bridge.enabled !== true || !Number.isFinite(bridge.heartbeatAt)
+    || Date.now() - bridge.heartbeatAt > 150000 || bridge.heartbeatAt > Date.now() + 30000);
+  if (bridgeDown) {
+    reason = "控制橋接已中斷，請先恢復橋接連線。";
+  } else if (!isClientOnline(data)) {
+    reason = "裝置離線，請先在電腦上啟動腳本。";
+  } else {
+    try { assertFirestoreControlWritable(data); } catch (error) { reason = error.message; }
+  }
+  const ready = !reason && !waiting;
+  return { reason, waiting, pending, bridgeDown,
+    RUN: ready && !pending && status === "PAUSE",
+    PAUSE: ready && !pending && status === "RUN",
+    STOP: ready && !(pending && data.desiredState === "STOP") };
+}
+
 function setButtonsDisabled(disabled) {
   const noClient = !pcDropdown.value || !cache.has(pcDropdown.value);
   const data = selectedClientData() || {};
-  const pending = toInteger(readField(data, "nonce", 0), 0) > toInteger(readField(data, "lastAckNonce", 0), 0);
-  const value = Boolean(disabled || noClient || pending);
+  const flow = pageFlow(data);
+  const value = Boolean(disabled || noClient || flow.pending || flow.waiting || flow.reason);
   const schedule = readServerSchedule(selectedClientData() || {});
   const targets = Array.from(serverTargetSelect.options)
     .filter((option) => option.value && !option.disabled);
@@ -1815,14 +1841,13 @@ function setButtonsDisabled(disabled) {
   }
   const noSwitchTarget = !schedule.enabled || schedule.list.length < 2 || targets.length === 0;
   pcDropdown.disabled = Boolean(disabled || cache.size === 0);
-  btnPause.disabled = value;
-  btnRun.disabled = value;
-  btnStop.disabled = noClient;
+  btnPause.disabled = value || !flow.PAUSE;
+  btnRun.disabled = value || !flow.RUN;
+  btnStop.disabled = noClient || !flow.STOP || sendingState === "STOP" || Boolean(disabled && data.companyBridge);
   const restartSupported = supportsRemoteRestart(data);
   btnRestart.disabled = value || !restartSupported || !isClientOnline(data);
   btnRestart.title = !restartSupported ? "執行端尚未回報安全重新啟動能力，請先更新 Payload"
     : !isClientOnline(data) ? "裝置離線，沒有命令接收端" : "完整關閉此裝置的鋤地流程，經正式啟動器更新後恢復；不重開 Windows";
-  btnRun.disabled = value || !isClientOnline(data);
   serverTargetSelect.disabled = Boolean(value || noSwitchTarget);
   btnSwitchServer.disabled = Boolean(value || noSwitchTarget || !serverTargetSelect.value);
 }
@@ -1835,8 +1860,7 @@ function renderClients(refreshSelected = true) {
   for (const [id, data] of cache.entries()) {
     const hb = Number(readField(data, "lastHeartbeat", 0));
     const status = normalizeStatus(readField(data, "status", "UNKNOWN"));
-    const onlineByHeartbeat = now - hb <= OFFLINE_THRESHOLD_MS;
-    const online = status !== "OFFLINE" && status !== "STOP" && onlineByHeartbeat;
+    const online = isClientOnline(data, now);
     if (online) onlineCount += 1;
 
     rows.push({
@@ -2245,7 +2269,7 @@ function commandHistoryLabel(entry) {
   const prefix = entry.targetServerIndex > 0 ? `${entry.targetServerIndex}. ` : "";
   if (entry.requestedState === "SWITCH_SERVER") return `切換伺服器 → ${prefix}${target}`;
   if (entry.requestedState === "COMPLETE_SERVER") return `標記今日完成 → ${prefix}${target}`;
-  return entry.requestedState;
+  return { RUN: "開始", PAUSE: "暫停", STOP: "停止" }[entry.requestedState] || entry.requestedState;
 }
 
 function renderHistory() {
@@ -2302,7 +2326,8 @@ function setCommandStatus(kind, title, detail) {
 
 function renderCommandStatus() {
   if (sending) {
-    setCommandStatus("sending", `正在送出 ${sendingState}…`, "Firestore 交易提交中，尚未宣告成功。");
+    const action = { RUN: "開始", PAUSE: "暫停", STOP: "停止" }[sendingState] || sendingState;
+    setCommandStatus("sending", "正在送出「" + action + "」…", "等待裝置回覆。");
     return;
   }
 
@@ -2330,11 +2355,19 @@ function renderCommandStatus() {
     return;
   }
 
+  const flow = pageFlow(data);
+  if (flow.reason) {
+    const stopped = normalizeStatus(data.status) === "OFFLINE" && data.lastAckState === "STOP"
+      && data.lastAckResult === "APPLIED" && Number(data.nonce) > 0 && Number(data.nonce) === Number(data.lastAckNonce)
+      && data.desiredState === "STOP" && !flow.bridgeDown;
+    setCommandStatus("idle", stopped ? "腳本已停止" : "目前無法控制", flow.reason);
+    return;
+  }
   const companyStatus = companyRequestStatus(data);
   if (companyStatus) { setCommandStatus(companyStatus.state, companyStatus.title, companyStatus.detail); return; }
   const latest = deriveCommandHistory(data)[0];
   if (!latest) {
-    setCommandStatus("idle", "尚未送出新版命令", "只有收到精確 ACK 才會顯示成功。");
+    setCommandStatus("idle", flow.RUN ? "腳本已暫停" : "腳本執行中", flow.RUN ? "按「開始」繼續。" : "按「暫停」可稍後繼續。");
     return;
   }
 
@@ -2915,7 +2948,7 @@ function commandValidationError(result, message) {
 }
 
 async function sendCommand(state, payload = {}) {
-  if (sending && state !== "STOP") return;
+  if (sending && (state !== "STOP" || sendingState === "STOP")) return;
   const id = pcDropdown.value;
   if (!id) {
     statusMsg.textContent = "請先選擇一台在線電腦";
@@ -2933,9 +2966,14 @@ async function sendCommand(state, payload = {}) {
     setCommandStatus("rejected", "無法重新啟動", "需要在線執行端明確回報安全重新啟動能力；舊版本或離線裝置不能接收此命令。");
     return;
   }
-  if (commandState === "RUN" && !isClientOnline(selected)) {
-    setCommandStatus("rejected", "裝置離線", "沒有命令接收端；請先在裝置本機啟動。");
-    return;
+  const basic = ["RUN", "PAUSE", "STOP"].includes(commandState);
+  if (basic) {
+    const flow = pageFlow(selected);
+    if (!flow[commandState] || (sending && selected.companyBridge)) {
+      setCommandStatus("rejected", "目前無法執行", flow.reason || (flow.pending || flow.waiting || sending
+        ? "請等待上一筆命令回覆。" : "腳本狀態已改變，請重新確認。"));
+      return;
+    }
   }
 
   let requestedServerIndex = 0;
@@ -2993,7 +3031,9 @@ async function sendCommand(state, payload = {}) {
     }
   }
 
-  sending = true;
+  // 停止可插隊取代直連命令。舊交易的延遲回覆不得改寫新命令的狀態。
+  const flight = {};
+  sending = flight;
   sendingState = commandState === "SWITCH_SERVER"
     ? `切換伺服器 → ${requestedServerIndex}. ${requestedServerName}`
     : commandState === "COMPLETE_SERVER"
@@ -3019,7 +3059,11 @@ async function sendCommand(state, payload = {}) {
         }
         if (!isClientOnline(data)) throw commandValidationError("DEVICE_OFFLINE", "裝置離線，沒有命令接收端。");
       }
-      if (commandState === "RUN" && !isClientOnline(data)) throw commandValidationError("DEVICE_OFFLINE", "裝置離線，請先在本機啟動。");
+      if (sending !== flight) throw commandValidationError("SUPERSEDED", "已由停止命令取代。");
+      if (basic) {
+        const flow = pageFlow(data);
+        if (!flow[commandState]) throw commandValidationError("STATE_CHANGED", flow.reason || "狀態已變更或命令仍待回覆，請確認裝置狀態。");
+      }
       if (isServerTargetCommand(commandState)) {
         const currentSchedule = readServerSchedule(data);
         const currentProgress = readServerProgress(data, currentSchedule);
@@ -3132,13 +3176,21 @@ async function sendCommand(state, payload = {}) {
       };
     });
 
-    cache.set(id, result.data);
+    if (sending !== flight) return;
+    // 監聽器可能比交易的 Promise 更早收到裝置回覆，不用較舊的快照蓋掉它。
+    const observed = cache.get(id);
+    if (!observed || (Number(observed.lastAckNonce || 0) <= Number(result.data.lastAckNonce || 0)
+      && Number(observed.nonce || 0) <= Number(result.data.nonce || 0)
+      && (!result.data.companyRequest || observed.companyReceipt?.id !== result.data.companyRequest.id))) {
+      cache.set(id, result.data);
+    }
     sending = false;
     sendingState = "";
     commandError = null;
     renderSelectedClient();
     window.setTimeout(() => void loadClients(), 1200);
   } catch (e) {
+    if (sending !== flight) return;
     sending = false;
     sendingState = "";
     commandError = {
@@ -3158,11 +3210,11 @@ async function sendCommand(state, payload = {}) {
 btnPause.addEventListener("click", () => void sendCommand("PAUSE"));
 btnRun.addEventListener("click", () => void sendCommand("RUN"));
 btnRestart.addEventListener("click", () => {
-  if (!confirm("確定要完整關閉選取裝置的鋤地腳本／遊戲／OKWW／LRMCAI，再由正式啟動器檢查更新並恢復流程？不會重新啟動 Windows。")) return;
+  if (!confirm("確定要完整關閉選取裝置的鋤地腳本／遊戲／LRMCAI，再由正式啟動器檢查更新並恢復流程？不會重新啟動 Windows。")) return;
   void sendCommand("RESTART_UPDATE");
 });
 btnStop.addEventListener("click", () => {
-  if (!confirm("確定要遠端關閉腳本並完整關閉遊戲/OKWW/LRMCAI？")) return;
+  if (!confirm("確定要停止選取電腦的腳本、遊戲和 LRMCAI？停止後須在電腦上重新開啟腳本。")) return;
   void sendCommand("STOP");
 });
 btnSwitchServer.addEventListener("click", () => {
@@ -3296,6 +3348,10 @@ updateCodexMessageControls();
 setActiveView(activeView, false);
 startCodexSupportListener();
 startClientListener();
-window.setInterval(renderCommandStatus, 1000);
+// 連線中斷時不會再收到快照，沿用本地計時器更新按鈕，不增加雲端讀取。
+window.setInterval(() => {
+  setButtonsDisabled(sending);
+  renderCommandStatus();
+}, 1000);
 window.setInterval(renderSettingsStatus, 1000);
 window.setInterval(() => void cleanupStaleClients(), 60_000);

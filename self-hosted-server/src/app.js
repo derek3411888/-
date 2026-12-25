@@ -33,6 +33,7 @@ import {
   saveFirestoreCommand,
   saveFirestoreSettings,
 } from "./firestore-bridge.js";
+import { assertFlowCommand } from "./firestore-command.js";
 import { normalizeLiveQualityProfile, normalizeSettingsInput, firestoreDesiredSettingsFields } from "./settings.js";
 import { normalizeGameMaintenance } from "./game-maintenance.js";
 import { discardFetchBody, withHeaderTimeout } from "./hls-proxy.js";
@@ -212,6 +213,9 @@ export async function sendCommand(uid, body, allowShadow = false, transaction = 
     if (pending.rowCount && command === "STOP" && pending.rows[0].command === "STOP") {
       return pending.rows[0];
     }
+    // 鎖住裝置後再核對心跳，避免其他分頁已暫停／恢復時重送。優先停止仍可取代待處理的指令。
+    const current = device.rows[0];
+    if (!pending.rowCount) assertFlowCommand(command, current.state, new Date(current.last_seen || 0).valueOf(), Date.now());
     if (pending.rowCount) {
       await client.query("UPDATE commands SET status='SUPERSEDED',ack_detail='由 STOP 優先取代' WHERE id=$1", [pending.rows[0].id]);
     }
@@ -507,7 +511,12 @@ async function ackCommand(uid, body) {
        WHERE uid=$1 AND nonce=$2 RETURNING *`,
       [uid, nonce, result, detail, ackPayload],
     );
-    await client.query("UPDATE devices SET last_nonce=GREATEST(last_nonce,$2),updated_at=now() WHERE uid=$1", [uid, nonce]);
+    // 只有裝置完成關閉後的 APPLIED 才代表接收端退出。失敗回覆仍要允許重試。
+    await client.query(
+      `UPDATE devices SET last_nonce=GREATEST(last_nonce,$2),updated_at=now(),
+         state=CASE WHEN $3 AND last_nonce<=$2 THEN 'OFFLINE' ELSE state END WHERE uid=$1`,
+      [uid, nonce, state === "STOP" && result === "APPLIED"],
+    );
     return row.rows[0];
   });
   eventHub.emit("command", { uid, nonce, status: "ACKED", result, at: Date.now() });
@@ -652,7 +661,7 @@ async function listDevices() {
         AND d.last_seen > now()-interval '5 minutes'
         AND NOT EXISTS (
           SELECT 1 FROM commands stopped
-          WHERE stopped.uid=d.uid AND stopped.command='STOP' AND stopped.status='ACKED'
+          WHERE stopped.uid=d.uid AND stopped.command='STOP' AND stopped.status='ACKED' AND stopped.ack_result='APPLIED'
             AND stopped.acked_at>=d.last_seen
         )) AS online,
       c.nonce AS pending_nonce,c.command AS pending_command,c.created_at AS pending_created_at,
@@ -673,7 +682,7 @@ async function deviceDetails(uid) {
         AND d.last_seen>now()-interval '5 minutes'
         AND NOT EXISTS (
           SELECT 1 FROM commands stopped
-          WHERE stopped.uid=d.uid AND stopped.command='STOP' AND stopped.status='ACKED'
+          WHERE stopped.uid=d.uid AND stopped.command='STOP' AND stopped.status='ACKED' AND stopped.ack_result='APPLIED'
             AND stopped.acked_at>=d.last_seen
         )) AS online,
         c.nonce AS pending_nonce,c.command AS pending_command,c.created_at AS pending_created_at,

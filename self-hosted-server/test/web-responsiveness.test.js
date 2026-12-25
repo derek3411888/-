@@ -189,7 +189,7 @@ test("client listener applies only changed documents and does not touch unrelate
 test("unrelated client changes still refresh selected-device age-dependent summaries", () => {
   const calls = [];
   const dropdown = { value: "selected", appendChild() {}, innerHTML: "" };
-  const context = runFunctions(companySource, ["toInteger", "toMillis", "readField", "normalizeStatus", "renderClients"], {
+  const context = runFunctions(companySource, ["toInteger", "toMillis", "readField", "normalizeStatus", "isClientOnline", "renderClients"], {
     Date: fixedDate, OFFLINE_THRESHOLD_MS: 30_000,
     cache: new Map([["selected", { status: "RUN", lastHeartbeat: 1 }]]), pcDropdown: dropdown,
     document: { createElement: () => ({}) }, statusMsg: {}, maintenanceNotice: "",

@@ -89,6 +89,17 @@ function normalizeHistoryEntry(value = {}) {
   };
 }
 
+// 自架與備援通道共用相同的狀態判斷。開始只解除暫停，沒有接收端時不可預留下一次開機的命令。
+export function assertFlowCommand(command, state, heartbeat, now) {
+  if (!["RUN", "PAUSE", "STOP"].includes(command)) return;
+  if (!["RUN", "PAUSE"].includes(state) || !Number.isFinite(heartbeat) || heartbeat <= 0 || now - heartbeat > 300_000) {
+    throw new HttpError(409, "裝置離線，請先在電腦上啟動腳本", "DEVICE_OFFLINE");
+  }
+  if (command === state) {
+    throw new HttpError(409, state === "RUN" ? "腳本已在執行" : "腳本已暫停", "COMMAND_STATE_CHANGED");
+  }
+}
+
 export function firestoreCommandState(document = null) {
   const nonce = integer(firestoreField(document, "nonce", 0), 0, 0, Number.MAX_SAFE_INTEGER);
   const lastAckNonce = integer(firestoreField(document, "lastAckNonce", 0), 0, 0, Number.MAX_SAFE_INTEGER);
@@ -186,6 +197,9 @@ export async function forwardCommandWithFirestoreCas({
     }
 
     const sentAt = now();
+    // 每次重試都使用新讀到的裝置狀態，保留前面的冪等與優先停止判斷。
+    if (!current.pending) assertFlowCommand(normalizedCommand, String(firestoreField(document, "status", "")).toUpperCase(),
+      Number(firestoreField(document, "lastHeartbeat", 0)), sentAt);
     const nonce = Math.max(current.nonce, current.lastAckNonce) + 1;
     const superseded = current.pending
       ? current.history.map((entry) => entry.commandNonce === current.nonce

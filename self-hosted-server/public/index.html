@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#f5f5f7">
   <meta name="color-scheme" content="light">
   <title>鳴潮自動鋤地控制台</title>
-  <link rel="stylesheet" href="/styles.css?v=__SERVER_VERSION__-apple-console-v1">
+  <link rel="stylesheet" href="/styles.css?v=__SERVER_VERSION__-apple-console-v1-flow-v2">
 </head>
 <body class="apple-ui">
   <a class="skip-link" href="#appView">跳到主要內容</a>
@@ -160,7 +160,7 @@
       <section id="gameMaintenanceCard" class="card game-maintenance" aria-label="版本維護狀態" hidden></section>
       <div class="grid two">
         <article class="card">
-          <div class="section-title"><div><h2>流程控制</h2><p>命令受理與實機結果分開確認；重新啟動後仍需核對新心跳與進度。</p></div></div>
+          <div class="section-title"><h2>流程控制</h2></div>
           <div class="flow-box">
             <span id="flowBadge" class="badge muted">等待裝置</span>
             <strong id="flowServer">尚無流程資料</strong>
@@ -168,19 +168,22 @@
             <p id="switchProgress" class="hint"></p>
           </div>
           <div class="button-row control-actions">
-            <button id="pauseButton" class="warn" type="button">暫停</button>
-            <button id="runButton" class="ok" type="button">啟動</button>
-            <button id="restartButton" type="button" disabled>重新啟動</button>
-            <button id="stopButton" class="danger" type="button">關閉腳本</button>
+            <button id="runButton" class="ok" type="button" disabled>開始</button>
+            <button id="pauseButton" class="warn" type="button" disabled>暫停</button>
+            <button id="stopButton" class="danger" type="button" disabled>停止</button>
           </div>
-          <div id="commandStatus" class="notice muted" role="status" aria-live="polite">尚未送出命令。</div>
-          <label class="field">跳到指定伺服器
-            <div class="inline">
-              <select id="serverSelect"><option value="">無設定</option></select>
-              <button id="switchButton" type="button">切換</button>
-              <button id="completeButton" type="button">標記今日完成</button>
-            </div>
-          </label>
+          <div id="commandStatus" class="notice muted" role="status" aria-live="polite">等待裝置回報。</div>
+          <details>
+            <summary>其他操作</summary>
+            <button id="restartButton" type="button" disabled>重新啟動</button>
+            <label class="field">跳到指定伺服器
+              <div class="inline">
+                <select id="serverSelect"><option value="">無設定</option></select>
+                <button id="switchButton" type="button" disabled>切換</button>
+                <button id="completeButton" type="button" disabled>標記今日完成</button>
+              </div>
+            </label>
+          </details>
           <p id="serverProgress" class="hint">尚未收到今日伺服器進度。</p>
           <div id="selfHealingStatus" class="notice muted">自動偵錯：等待裝置回報。</div>
           <details><summary>裝置詳細狀態</summary><pre id="deviceMeta"></pre></details>
@@ -330,6 +333,6 @@
 
   <div id="toast" class="toast" hidden></div>
   <script src="/vendor/hls.min.js?v=1.6.13"></script>
-  <script type="module" src="/app.js?v=__SERVER_VERSION__-codex-progress-v1-restart-v1-apple-console-v1"></script>
+  <script type="module" src="/app.js?v=__SERVER_VERSION__-codex-progress-v1-restart-v1-apple-console-v1-flow-v2"></script>
 </body>
 </html>

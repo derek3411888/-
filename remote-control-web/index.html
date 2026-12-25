@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#f5f5f7" />
   <meta name="color-scheme" content="light" />
   <title>AHK 遠端控制台</title>
-  <link rel="stylesheet" href="styles.css?v=20261023-apple-console-v1" />
+  <link rel="stylesheet" href="styles.css?v=20261023-apple-console-v1-flow-20261225" />
 </head>
 <body class="apple-ui">
   <a class="skip-link" href="#mainContent">跳到主要內容</a>
@@ -158,7 +158,7 @@
         <section class="card control-card" id="controlCard">
           <div class="section-heading">
             <h2>流程控制</h2>
-            <p class="sub">會顯示目前執行步驟、伺服器與最後命令結果。</p>
+            <p class="sub">開始只會恢復已暫停的腳本。停止後需在電腦上重新開啟。</p>
           </div>
 
           <div id="flowServerCard" class="flow-server-card" data-state="idle" aria-live="polite">
@@ -171,11 +171,10 @@
             <p id="serverSwitchNotifyStatus" class="flow-server-notify"></p>
           </div>
 
-          <div class="row buttons">
-            <button id="btnPause" class="warn" type="button">暫停</button>
-            <button id="btnRun" class="ok" type="button">啟動</button>
-            <button id="btnRestart" type="button" disabled>重新啟動</button>
-            <button id="btnStop" class="danger" type="button">關閉腳本</button>
+          <div class="button-row control-actions">
+            <button id="btnRun" class="ok" type="button" disabled>開始</button>
+            <button id="btnPause" class="warn" type="button" disabled>暫停</button>
+            <button id="btnStop" class="danger" type="button" disabled>停止</button>
           </div>
 
           <div id="commandStatus" class="command-status" data-status="idle" role="status" aria-live="polite">
@@ -183,16 +182,20 @@
             <span id="commandStatusDetail">只有收到精確 ACK 才會顯示成功。</span>
           </div>
 
-          <div class="server-switch-panel">
-            <label for="serverTargetSelect">跳下一個伺服器</label>
-            <div class="row server-switch-row">
-              <select id="serverTargetSelect" aria-describedby="serverSwitchHint">
-                <option value="">無設定</option>
-              </select>
-              <button id="btnSwitchServer" class="info" type="button" disabled>跳到所選伺服器</button>
+          <details>
+            <summary>其他操作</summary>
+            <button id="btnRestart" type="button" disabled>重新啟動</button>
+            <div class="server-switch-panel">
+              <label for="serverTargetSelect">跳下一個伺服器</label>
+              <div class="row server-switch-row">
+                <select id="serverTargetSelect" aria-describedby="serverSwitchHint">
+                  <option value="">無設定</option>
+                </select>
+                <button id="btnSwitchServer" class="info" type="button" disabled>跳到所選伺服器</button>
+              </div>
+              <p id="serverSwitchHint" class="sub">會依程式設定的伺服器順序列出可切換目標。</p>
             </div>
-            <p id="serverSwitchHint" class="sub">會依程式設定的伺服器順序列出可切換目標。</p>
-          </div>
+          </details>
 
           <div class="server-progress-panel">
             <div class="server-progress-heading">
@@ -411,6 +414,6 @@
     </div>
   </main>
 
-    <script type="module" src="app.js?v=p5.42-l5.56-s1.0.91-company2"></script>
+    <script type="module" src="app.js?v=pages-20261225-1"></script>
 </body>
 </html>

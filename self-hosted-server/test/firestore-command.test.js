@@ -23,7 +23,7 @@ test("forwards an atomic Firestore command with history", async () => {
     uid: "DEVICE_1",
     command: "RUN",
     idempotencyKey: "request-1",
-    readDocument: async () => document("stamp-1", { nonce: 7, lastAckNonce: 7, desiredState: "PAUSE", commandHistory: [] }),
+    readDocument: async () => document("stamp-1", { nonce: 7, lastAckNonce: 7, desiredState: "PAUSE", status: "PAUSE", lastHeartbeat: 123000, commandHistory: [] }),
     patchDocument: async (uid, fields, stamp) => { patched = { uid, fields, stamp }; },
     isConcurrencyConflict: () => false,
     now: () => 123456,
@@ -94,7 +94,7 @@ test("retries a Firestore compare-and-swap conflict", async () => {
   const result = await forwardCommandWithFirestoreCas({
     uid: "DEVICE_1",
     command: "RUN",
-    readDocument: async () => document(`stamp-${++reads}`, { nonce: 3, lastAckNonce: 3, desiredState: "RUN" }),
+    readDocument: async () => document(`stamp-${++reads}`, { nonce: 3, lastAckNonce: 3, desiredState: "PAUSE", status: "PAUSE", lastHeartbeat: Date.now() }),
     patchDocument: async () => {
       writes += 1;
       if (writes === 1) throw Object.assign(new Error("conflict"), { status: 412 });
