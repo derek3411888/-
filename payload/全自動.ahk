@@ -157,8 +157,8 @@ global WUTHERING_STARTUP_WAIT_SEC := 45
 global WUTHERING_UPDATE_RECOVERY_WAIT_SEC := 300
 global WUTHERING_NO_WINDOW_TOLERANCE := 3
 global WUTHERING_NO_WINDOW_RESTART_SEC := 180
-global PAYLOAD_BUILD_VERSION := "5.47"
-global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.61"
+global PAYLOAD_BUILD_VERSION := "5.48"
+global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.62"
 global LAST_INPUT_ACTIVATION_FAILURE_CODE := ""
 global LAST_INPUT_ACTIVATION_FAILURE_DETAIL := ""
 global SERVER_SCHEDULE_ENABLED := false
@@ -4862,7 +4862,7 @@ ResolveWutheringPrimaryInputWindow(preferredHwnd := 0) {
 
 ; E) 取得並啟動鳴潮路徑（可記憶）
 EnsureWutheringRunning() {
-    WriteStep("啟動鳴潮", "透過 Steam 或庫洛啟動器進入遊戲，不自動下載或更新")
+    WriteStep("啟動鳴潮", "由 Steam 或庫洛啟動，辨識啟動器更新進度及進入遊戲按鈕")
     result := GM_StartLauncherFlow()
     WriteStepResult("啟動鳴潮", result.ok, result.detail)
     return result.ok
@@ -8348,7 +8348,7 @@ ShowCombinedConfigSetupGui(cfgPath, section, state, reason := "") {
     g.AddText("xs y+12 w950 h50", "Steam 版可選桌面的鳴潮 .url 或填 steam://run/3513350。官方版請選鳴潮捷徑（.lnk）或 launcher.exe。")
     txtMaintenanceProvider := g.AddText("xs y+12 w950 h90", "尚未執行來源偵測。重新偵測只讀取安裝資訊，不開遊戲、不發起下載。")
     btnMaintenanceProbe := g.AddButton("xs y+10 w180 h32", "重新偵測安裝來源")
-    g.AddText("xs y+14 w950 h95", "版本更新日以台灣時間 00:00–23:59 計算；整天不啟動遊戲、不自動更新、不消耗重啟次數，寄送略過通知。`n其他日期透過 Steam 或庫洛啟動器啟動。啟動器要求更新或登入時會停止並通知。Steam 自行排程的下載不受本程式控制。")
+    g.AddText("xs y+14 w950 h95", "版本更新日以台灣時間 00:00–23:59 計算；整天不啟動遊戲、不自動更新、不消耗重啟次數，寄送略過通知。`n其他日期由 Steam 或庫洛啟動，自動處理更新、下載與繼續，完成後進入遊戲。登入或資源包選擇須手動處理。")
 
     tabs.UseTab()
     ; === 底部按鈕區（永遠位於分頁外） ===

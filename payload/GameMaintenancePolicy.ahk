@@ -246,7 +246,7 @@ GM_EvaluateDaySkip(previous,input) {
     state.actionId := "", state.actionStage := "", state.f11InputAttempted := false
     state.provider := GM_Value(GM_Value(input,"install",0),"provider","unknown")
     state.fingerprint := GM_Value(GM_Value(input,"install",0),"fingerprint",state.fingerprint)
-    return GM_Decision(state,"NORMAL","resume_flow","","非版本更新日，透過已驗證的啟動器進入遊戲，不自動下載或更新。")
+    return GM_Decision(state,"NORMAL","resume_flow","","非版本更新日，由已驗證的啟動器處理遊戲更新並進入遊戲。")
 }
 
 GM_EvaluateLauncher(state,input,observedPhase) {

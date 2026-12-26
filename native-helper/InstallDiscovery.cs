@@ -63,9 +63,12 @@ namespace Wuthering.Native
                     matches = Within(entry.Real, gameRoot) && entry.Arguments.Length == 0;
                     if (entry.Real.Length > 0 && IgnoreCase.Equals(entry.Real, launcher))
                         matches = (provider == "kuro" && (entry.Arguments.Length == 0 || IsKuroArguments(entry.Arguments))) || (provider == "steam" && IsSteamArguments(entry.Arguments));
-                    if (provider == "kuro" && entry.Real.Length > 0 && launcher.Length > 0 && entry.Arguments.Length == 0)
+                    // Steam 的庫洛入口僅用於比對，啟動時仍由 Steam 傳入指定 AppID。
+                    string bootstrap = Text(install, "steamBootstrap");
+                    if (bootstrap.Length > 0 && IgnoreCase.Equals(entry.Real, bootstrap) && (entry.Arguments.Length == 0 || IsKuroArguments(entry.Arguments))) matches = true;
+                    if ((provider == "kuro" || bootstrap.Length > 0) && entry.Real.Length > 0 && launcher.Length > 0 && entry.Arguments.Length == 0)
                     {
-                        string prefix = Parent(launcher).TrimEnd('\\') + "\\";
+                        string prefix = Parent(bootstrap.Length > 0 ? bootstrap : launcher).TrimEnd('\\') + "\\";
                         if (entry.Real.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && Match(entry.Real.Substring(prefix.Length), @"^\d+(?:\.\d+){1,3}\\launcher_main\.exe$")) matches = true;
                     }
                 }
@@ -76,7 +79,9 @@ namespace Wuthering.Native
             {
                 foreach (string key in new [] { "provider", "appId", "gameRoot", "launcherPath", "manifestPath", "contentLogPath" }) result[key] = Get(matching[0], key, "");
                 // 只把已辨識的啟動器類型傳給主程式，捷徑中的文字不作為待執行的命令。
-                result["evidence"] = Text(matching[0], "launcherProduct") == "KURO GAMES"
+                result["evidence"] = Text(matching[0], "steamBootstrap").Length > 0
+                    ? new string[] { "configured-entry-matches-canonical-game-root", "installation-files-verified", "steam-kuro-launcher" }
+                    : Text(matching[0], "launcherProduct") == "KURO GAMES"
                     ? new string[] { "configured-entry-matches-canonical-game-root", "installation-files-verified", "kuro-games-aki" }
                     : new string[] { "configured-entry-matches-canonical-game-root", "installation-files-verified" };
             }
@@ -210,16 +215,35 @@ namespace Wuthering.Native
                         if (directory.Length == 0 || directory == "." || directory == ".." || Match(directory, @"[\\/:]")) continue;
                         string gameRoot = Path.Combine(library, @"steamapps\common", directory);
                         string gameExe = Path.Combine(gameRoot, @"Client\Binaries\Win64\Client-Win64-Shipping.exe");
-                        if (!File.Exists(gameExe)) continue;
-                        string realRoot = RealPath(gameRoot);
-                        if (!Within(RealPath(gameExe), realRoot)) continue;
+                        // 新版可先安裝啟動器再下載遊戲。比對實體路徑，禁止接合點導向另一套官版。
+                        string realRoot = RealPath(gameRoot), bootstrap = Path.Combine(realRoot, "launcher.exe");
+                        if (!Within(realRoot, RealPath(Path.Combine(library, @"steamapps\common")))) continue;
+                        bool bundled = File.Exists(bootstrap);
+                        if (bundled)
+                        {
+                            evidence.Add(FileIdentity(bootstrap, false));
+                            if (!IgnoreCase.Equals(RealPath(bootstrap), bootstrap) || !VerifiedKuroLauncher(bootstrap)) continue;
+                            realRoot = Path.Combine(realRoot, "Wuthering Waves Game");
+                            if (File.Exists(realRoot) || (Directory.Exists(realRoot) && !IgnoreCase.Equals(RealPath(realRoot), realRoot))) continue;
+                            gameExe = Path.Combine(realRoot, @"Client\Binaries\Win64\Client-Win64-Shipping.exe");
+                        }
+                        else if (!File.Exists(gameExe)) continue;
+                        if (File.Exists(gameExe) && !Within(RealPath(gameExe), realRoot)) continue;
                         evidence.Add(FileIdentity(launcher, false)); evidence.Add(FileIdentity(gameExe, false));
                         installs.Add(Map("provider", "steam", "appId", AppId, "gameRoot", realRoot, "launcherPath", RealPath(launcher),
-                            "manifestPath", manifest, "contentLogPath", Path.Combine(steamRoot, @"logs\content_log.txt")));
+                            "steamBootstrap", bundled ? bootstrap : "", "manifestPath", manifest, "contentLogPath", Path.Combine(steamRoot, @"logs\content_log.txt")));
                     }
                     catch { evidence.Add("unreadable-or-invalid-manifest"); }
                 }
             }
+        }
+
+        // 兩種發行管道沿用相同的公司與產品資訊驗證。
+        private static bool VerifiedKuroLauncher(string path)
+        {
+            FileVersionInfo version = FileVersionInfo.GetVersionInfo(path);
+            return !String.IsNullOrEmpty(version.CompanyName) && Match(version.CompanyName, "Kuro")
+                && (IgnoreCase.Equals(version.ProductName, "Wuthering Waves") || IgnoreCase.Equals(version.ProductName, "KURO GAMES"));
         }
 
         private static void ReadKuroInventory(Entry entry, List<Dictionary<string, object>> installs, List<string> evidence)
@@ -234,8 +258,7 @@ namespace Wuthering.Native
                 {
                     FileVersionInfo version = FileVersionInfo.GetVersionInfo(launcher);
                     // 新版 KURO GAMES 與舊版專用啟動器都要符合發行商、目錄與鳴潮執行檔驗證。
-                    if (String.IsNullOrEmpty(version.CompanyName) || !Match(version.CompanyName, "Kuro")
-                        || !(IgnoreCase.Equals(version.ProductName, "Wuthering Waves") || IgnoreCase.Equals(version.ProductName, "KURO GAMES"))) continue;
+                    if (!VerifiedKuroLauncher(launcher) || installs.Exists(i => IgnoreCase.Equals(Text(i, "steamBootstrap"), launcher))) continue;
                     string realRoot = RealPath(root);
                     if (!Within(RealPath(gameExe), realRoot)) continue;
                     installs.Add(Map("provider", "kuro", "appId", 0, "gameRoot", realRoot, "launcherPath", RealPath(launcher), "launcherProduct", version.ProductName.ToUpperInvariant(), "manifestPath", "", "contentLogPath", ""));

@@ -42,7 +42,52 @@ TestStableLaunch() {
     result := GM_StableLaunch({provider:"steam",appId:3513350,launcherPath:"D:\fixture\steam.exe",identityVerified:true,gameRoot:"D:\fixture"},hooks,1000)
     GMTest_Assert(!result.ok && result.errorCode = "SKIPPED_UPDATE_DAY" && calls.Length = 0,"an externally appeared window cannot bypass the day gate into farming")
     TestKuroPlay()
+    TestLauncherUpdate()
     TestSlowGameWindow()
+}
+
+; 使用實際啟動循環搭配假時鐘。包含下載超過 45 秒、進度停住、暫停與重複畫面。
+TestLauncherUpdate() {
+    for provider in ["steam","kuro"] {
+        install := {provider:provider,appId:3513350,steamKuro:provider = "steam",identityVerified:true,
+            gameRoot:"D:\fixture\Wuthering Waves Game",launcherPath:"D:\fixture\" (provider = "steam" ? "steam.exe" : "launcher.exe")}
+        for name in ["update","automatic","stall","stop","login","unverified","confirm","delayed","replaced"] {
+            scenario := name, tick := 0, clicks := "", launches := 0, ready := false, intent := "RUN"
+            hooks := {Exists:(*) => true, Intent:(*) => intent, Ready:(*) => ready, Now:(*) => tick,
+                Wait:(ms) => (tick += scenario = "stall" && tick > 5000 ? 5000 : ms,
+                    intent := scenario = "stop" && tick > 70000 ? "STOP" : "RUN"),
+                Launch:(*) => (++launches,true), BeforeLaunch:(*) => {ok:true},
+                ReadKuro:(*) => TestUpdateObservation(scenario,tick),
+                Play:(obs) => (clicks .= obs.kind "|",ready := obs.kind = "play",true)}
+            result := GM_StableLaunch(install,hooks,45000)
+            GMTest_Assert(launches = 1,"只派送一次：" provider "/" scenario)
+            if scenario = "update"
+                GMTest_Assert(result.ok && clicks = "launcher_update|launcher_restart|update|download|resume|play|","依序更新至遊戲視窗：" provider "/" clicks)
+            else if scenario = "automatic"
+                GMTest_Assert(result.ok && clicks = "play|","持續下載不重按，進度超過半小時仍可進入")
+            else if scenario = "stall"
+                GMTest_Assert(result.errorCode = "UPDATE_STALLED" && tick >= 1800000 && tick < 1810000 && !clicks,"無進度需有上限")
+            else if scenario = "stop"
+                GMTest_Assert(result.errorCode = "STOPPED" && !clicks,"下載中停止不點擊")
+            else if scenario = "delayed"
+                GMTest_Assert(!result.ok && clicks = "update|" && tick <= 185000,"更新按鈕沒有反應也不連點")
+            else
+                GMTest_Assert(!result.ok && !clicks,"登入、任意確認、未驗證或視窗被換掉一律不按：" scenario)
+        }
+    }
+}
+
+TestUpdateObservation(scenario,tick) {
+    if scenario = "update"
+        kind := tick < 3000 ? "launcher_update" : tick < 6000 ? "launcher_restart" : tick < 9000 ? "update"
+            : tick < 12000 ? "download" : tick < 15000 ? "resume" : tick < 60000 ? "downloading"
+            : tick < 110000 ? "verifying" : "play"
+    else
+        kind := scenario = "login" ? "login_required" : scenario = "confirm" ? "confirm"
+            : scenario = "delayed" ? "update" : scenario = "automatic" && tick > 1900000 ? "play"
+            : scenario = "unverified" || scenario = "replaced" ? "download" : "downloading"
+    return {kind:kind,identityVerified:scenario != "unverified",identityKey:scenario = "replaced" ? String(tick) : "fixture",
+        launcherVersion:"3.2.0.3",button:{x:1090,y:685},progressPercent:scenario = "automatic" ? Floor(tick/30000) : 15}
 }
 
 TestSlowGameWindow() {
@@ -84,7 +129,7 @@ TestKuroPlay() {
             Play:(*) => (++clicks,ready := scenario = "play" || scenario = "pause",scenario != "denied")}
         result := GM_StableLaunch(install,hooks,5000)
         GMTest_Assert(launches.Length = 1 && launches[1] == '"D:\fixture\launcher.exe" --game Aki',"庫洛共用啟動器只派送鳴潮一次：" scenario)
-        expectedClicks := InStr(",play,noWindow,denied,pause,","," scenario ",") ? 1 : 0
+        expectedClicks := InStr(",play,noWindow,denied,pause,update,","," scenario ",") ? 1 : 0
         GMTest_Assert(clicks = expectedClicks,"啟動器點擊次數錯誤：" scenario)
         GMTest_Assert(result.ok = (scenario = "play" || scenario = "appeared" || scenario = "pause"),"必須有已驗證的遊戲視窗：" scenario)
         if scenario = "noWindow"

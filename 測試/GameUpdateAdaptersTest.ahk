@@ -103,6 +103,18 @@ TestUpdateAdapters() {
     GMTest_Assert(!GMU_ClickLauncherVerified(install,launcher,action,guard) && taps.Length = 2,"sibling install is not the selected official launcher")
     launcher.path := officialRoot "\untrusted\launcher_main.exe", live := launcher.Clone()
     GMTest_Assert(!GMU_ClickLauncherVerified(install,launcher,action,guard),"unrecognized helper subfolder cannot receive updater input")
+
+    ; Steam 與獨立官版可以同時存在。只允許安裝清單指向的子啟動器接收點擊。
+    steam := {provider:"steam",appId:3513350,steamKuro:true,identityVerified:true,
+        launcherPath:"C:\Steam\steam.exe",gameRoot:officialRoot "\Wuthering Waves Game"}
+    launcher.path := officialRoot "\3.2.0.3\launcher_main.exe", live := launcher.Clone()
+    GMTest_Assert(GMU_ClickLauncherVerified(steam,launcher,action,guard) && taps.Length = 3,"Steam 鳴潮版本目錄下的官方 UI")
+    for bad in [steam.launcherPath,officialRoot "-other\3.2.0.3\launcher_main.exe",officialRoot "\3.2.0.3\launcher_updater.exe"] {
+        live.path := bad
+        GMTest_Assert(!GMU_IsLauncherProcessPath(steam,bad),"拒絕非官方前景：" bad)
+    }
+    steam.steamKuro := false
+    GMTest_Assert(!GMU_IsLauncherProcessPath(steam,launcher.path),"舊版 Steam 不猜測相鄰目錄")
 }
 
 TestLauncherModalSelection() {

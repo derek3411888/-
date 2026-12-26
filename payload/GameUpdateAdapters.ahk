@@ -115,15 +115,26 @@ GMU_TargetMatchesLauncher(install,expected,current) {
         && GM_Value(current,"desktopAvailable",false)
 }
 
+; 只有清單與廠商資訊均驗證過的新版 Steam 才有第二層啟動器。
+; Steam 自己的視窗永遠不能成為庫洛按鈕的輸入目標。
+GMU_HasKuroUi(install) {
+    return install.provider = "kuro" || (install.provider = "steam"
+        && GM_Value(install,"appId",0) = 3513350 && GM_Value(install,"steamKuro",false))
+}
+
 GMU_IsLauncherProcessPath(install,path) {
     launcher := GM_Value(install,"launcherPath","")
-    if path = "" || launcher = ""
+    if path = "" || launcher = "" || !GMU_HasKuroUi(install)
         return false
+    if install.provider = "steam" {
+        SplitPath(install.gameRoot,&folder,&root)
+        if folder != "Wuthering Waves Game" || root = ""
+            return false
+        launcher := root "\launcher.exe"
+    } else
+        SplitPath(launcher,,&root)
     if StrLower(path) = StrLower(launcher)
         return true
-    if GM_Value(install,"provider","") != "kuro"
-        return false
-    SplitPath(launcher,,&root)
     prefix := RTrim(root,"\") "\"
     if StrLower(SubStr(path,1,StrLen(prefix))) != StrLower(prefix)
         return false

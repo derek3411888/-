@@ -124,6 +124,25 @@ public static class InstallDiscoveryTests
         Eq("steam", Resolve(link, steam)["provider"], "exact Steam applaunch accepted");
         SaveLink(link, Path.Combine(steam, "steam.exe"), "-applaunch 999999");
         Eq("unknown", Resolve(link, steam)["provider"], "wrong shortcut arguments rejected");
+        // 模擬 Steam 先安裝啟動器，下載完成後仍只歸屬同一份清單。
+        string bundled = FakeSteam("Bundled Steam"), folder = Path.Combine(bundled, @"steamapps\common\Wuthering Waves");
+        File.Delete(GameExe(bundled));
+        string bootstrap = Path.Combine(folder, "launcher.exe"), nested = Path.Combine(folder, "Wuthering Waves Game");
+        File.Copy(Assembly.GetExecutingAssembly().Location, bootstrap);
+        string ui = Path.Combine(folder, @"3.2.0.3\launcher_main.exe"); Write(ui, "fixture");
+        SaveLink(link, ui, "");
+        Write(url, "[InternetShortcut]\r\nURL=steam://run/3513350\r\n");
+        foreach (string selection in new [] { bootstrap, ui, link, url, "steam://run/3513350" })
+        {
+            var direct = Resolve(selection, bundled);
+            Eq("steam", direct["provider"], "Steam launcher before download");
+            Eq(nested, direct["gameRoot"], "nested client root");
+            Eq(Path.Combine(bundled, "steam.exe"), direct["launcherPath"], "keep Steam launch");
+            True(Array.IndexOf((string[])direct["evidence"], "steam-kuro-launcher") >= 0, "Steam launcher evidence");
+        }
+        string nestedClient = Path.Combine(nested, @"Client\Binaries\Win64\Client-Win64-Shipping.exe"); Write(nestedClient, "fixture");
+        Eq("steam", Resolve(nestedClient, bundled)["provider"], "downloaded client has one owner");
+        Eq("steam", Resolve(ui, bundled)["provider"], "launcher remains Steam after download");
         string steam2 = FakeSteam("Second Steam");
         Eq("ambiguous", Resolve("steam://run/3513350", steam, steam2)["provider"], "conflicting installations not guessed");
         Eq("steam", Resolve(game, steam, steam2)["provider"], "selected root wins over unrelated install");

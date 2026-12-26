@@ -95,6 +95,26 @@ try {
     Assert-GMEqual (Resolve-GMInstallEvidence $loopEntry $inventory).provider 'unknown' 'Shortcut loop rejected'
     [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($link)
     [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
+    # 以替身模擬已驗證版本資訊，涵蓋首次下載與安裝後的唯一歸屬。
+    function Get-GMKuroLauncherVersion([string]$Path) { [pscustomobject]@{ProductName='Wuthering Waves';FileVersion='3.2.0.3'} }
+    $bootstrap=Join-Path $gameRoot 'launcher.exe'
+    [IO.File]::WriteAllBytes($bootstrap,[byte[]]@(1))
+    $nested=Join-Path $gameRoot 'Wuthering Waves Game'
+    $ui=Join-Path $gameRoot '3.2.0.3\launcher_main.exe'
+    [void][IO.Directory]::CreateDirectory((Split-Path $ui -Parent))
+    [IO.File]::WriteAllBytes($ui,[byte[]]@(1))
+    foreach ($selection in @($bootstrap,$ui,$urlPath,'steam://run/3513350')) {
+        $modern=Get-GMInstallInventory -LaunchEntry $selection -SteamRoots @($library) -SkipRegistry
+        $resolved=Resolve-GMInstallEvidence $modern.launchEntry $modern
+        Assert-GMEqual $resolved.provider 'steam' '新版 Steam 優先'
+        Assert-GMEqual $resolved.gameRoot $nested '首次下載前的遊戲目錄'
+        Assert-GMEqual ($resolved.evidence -contains 'steam-kuro-launcher') $true '新版啟動器證據'
+    }
+    $nestedExe=Join-Path $nested 'Client\Binaries\Win64\Client-Win64-Shipping.exe'
+    [void][IO.Directory]::CreateDirectory((Split-Path $nestedExe -Parent))
+    [IO.File]::WriteAllBytes($nestedExe,[byte[]]@(1))
+    $modern=Get-GMInstallInventory -LaunchEntry $nestedExe -SteamRoots @($library) -SkipRegistry
+    Assert-GMEqual (Resolve-GMInstallEvidence $modern.launchEntry $modern).provider 'steam' '下載後仍由 Steam 管理'
     [IO.File]::WriteAllText($manifest,'"AppState" { "appid" "3513350"')
     $partial=Get-GMInstallInventory -LaunchEntry $gameExe -SteamRoots @($library) -SkipRegistry
     Assert-GMEqual (Resolve-GMInstallEvidence $partial.launchEntry $partial).provider 'unknown' 'Half-written manifest never counts as installed'

@@ -5,7 +5,7 @@ GMU_NormalizeOcr(text) {
     if IsObject(text) || StrLen(text) > 2048
         return ""
     text := StrLower(text)
-    for pair in [["伺服器","服务器"],["維護","维护"],["暫時","暂时"],["暫停","暂停"],["無法","无法"],["遊戲","游戏"],["下載","下载"],["安裝","安装"],["驗證","验证"],["開始","开始"],["繼續","继续"],["啟動","启动"],["確認","确认"],["確定","确定"],["發現","发现"],["重啟","重启"],["請","请"]]
+    for pair in [["伺服器","服务器"],["維護","维护"],["暫時","暂时"],["暫停","暂停"],["無法","无法"],["遊戲","游戏"],["下載","下载"],["安裝","安装"],["驗證","验证"],["開始","开始"],["繼續","继续"],["啟動","启动"],["確認","确认"],["確定","确定"],["發現","发现"],["重啟","重启"],["請","请"],["壓","压"]]
         text := StrReplace(text,pair[1],pair[2])
     return RegExReplace(text,"\s+","")
 }
@@ -74,28 +74,23 @@ GMU_ClassifyLauncher(blocks,identity) {
         || !GM_Value(layout,"verified",false) || GM_Value(layout,"launcherVersion","") = ""
         || GM_Value(layout,"launcherVersion","") != GM_Value(identity,"launcherVersion",""))
         return result
-    selfUpdate := GMU_ClassifyLauncherSelfUpdate(blocks,identity)
-    if selfUpdate.kind != "unknown"
-        return selfUpdate
     buttons := [], stages := [], statusPercent := ""
     for block in blocks {
         text := GMU_NormalizeOcr(GM_Value(block,"text",""))
         if GMU_BlockInRoi(block,identity,GM_Value(layout,"status",0)) {
-            kind := RegExMatch(text,"^(下载中|正在下载|downloading)") ? "downloading"
-                : RegExMatch(text,"^(安装中|正在安装|installing)") ? "installing"
-                : RegExMatch(text,"^(验证中|正在验证|verifying|validating)") ? "verifying" : ""
-            if kind = "" && InStr(text,"暂停下载")
+            ; Steam 3.2.0.3 的下載圖示可能被讀成「业」。進度只用來等待，
+            ; 不以部分命中的文字觸發任何按鍵。先從原文取百分比，避免與倒數秒數連在一起。
+            kind := RegExMatch(text,"^(下载中|正在下载|更新中|正在更新|downloading|updating)") ? "downloading"
+                : RegExMatch(text,"^(安装中|正在安装|解压中|正在解压|installing|extracting)") ? "installing"
+                : RegExMatch(text,"^(验证中|正在验证|校验中|正在校验|verifying|validating)") ? "verifying" : ""
+            if kind = "" && RegExMatch(text,"暂停下载|下载中$|pausedownload$")
                 kind := "downloading"
-            if statusPercent = "" && RegExMatch(text,"(\d{1,3}(?:\.\d{1,2})?)%",&statusMatch)
+            if statusPercent = "" && RegExMatch(GM_Value(block,"text",""),"(?<!\d)(\d{1,3}(?:\.\d{1,2})?)\s*[%％]",&statusMatch)
                 && Number(statusMatch[1]) <= 100
                 statusPercent := Number(statusMatch[1])
-            if kind != "" {
-                percent := ""
-                if RegExMatch(text,"(\d{1,3}(?:\.\d{1,2})?)%",&match) && Number(match[1]) <= 100
-                    percent := Number(match[1])
-                stages.Push({kind:kind,percent:percent,evidence:text})
-            }
-            if RegExMatch(text,"^(磁[碟盘]空间不足|磁[碟盘]空間不足|insufficientdiskspace|notenoughdiskspace|下载失败|更新失败)")
+            if kind != "" && (!stages.Length || stages[1].kind != kind)
+                stages.Push({kind:kind,evidence:text})
+            if RegExMatch(text,"^(磁[碟盘]空间不足|磁[碟盘]空間不足|insufficientdiskspace|notenoughdiskspace|下载失[敗败]|更新失[敗败]|安装失[敗败]|验证失[敗败]|downloadfailed|updatefailed)")
                 return {kind:"error",button:0,percent:"",evidence:text,identityKey:result.identityKey}
             ; 正規化會將「請」轉成「请」，登入提示需在補讀按鈕前攔下。
             if RegExMatch(text,"^(请登录|请登入|请登錄|loginrequired|signintocontinue)")
@@ -104,28 +99,33 @@ GMU_ClassifyLauncher(blocks,identity) {
         if !GMU_BlockInRoi(block,identity,GM_Value(layout,"button",0))
             continue
         actionText := RegExReplace(text,"^[^0-9a-z\x{3400}-\x{9fff}]+|[^0-9a-z\x{3400}-\x{9fff}]+$","")
-        kind := RegExMatch(actionText,"^(更新|更新游戏|游戏更新|update)$") ? "update"
-            : RegExMatch(actionText,"^(下载|下载游戏|download)$") ? "download"
+        kind := RegExMatch(actionText,"^(更新|更新游戏|游戏更新|立即更新|开始更新|update|updategame|updatenow)$") ? "update"
+            : RegExMatch(actionText,"^(下载|下载游戏|开始下载|立即下载|download|downloadgame|startdownload)$") ? "download"
             : RegExMatch(actionText,"^(开始游戏|启动游戏|[進进]入游戏|startgame|play)$") ? "play"
-            : RegExMatch(actionText,"^(继续|继续下载|resume)$") ? "resume"
+            : RegExMatch(actionText,"^(继续|继续下载|继续更新|恢[復复]下载|resume|resumedownload)$") ? "resume"
             : RegExMatch(actionText,"^(确认|确定|confirm|ok)$") ? "confirm" : ""
-        ; MYTUF 的 2.6.5.0、3.2.0.2 均實測把「進入遊戲」讀成「進入游」。
+        ; MYTUF 官版與 MYDESKPC 的 Steam 3.2.0.3 實測均將「進入遊戲」讀成「進入游」。
         ; 僅在已核對版本與右下按鈕區內接受這個完整誤讀，仍須通過唯一按鈕及兩次取樣。
-        if kind = "" && (identity.launcherVersion = "2.6.5.0" || identity.launcherVersion = "3.2.0.2")
+        if kind = "" && (identity.launcherVersion = "2.6.5.0" || identity.launcherVersion = "3.2.0.2"
+            || (identity.launcherVersion = "3.2.0.3" && GM_Value(identity,"steamKuro",false)))
             && RegExMatch(actionText,"^[進进]入游$")
             kind := "play"
         if kind != ""
             buttons.Push({kind:kind,button:{x:(block.left+block.right)/2,y:(block.top+block.bottom)/2},evidence:text})
     }
+    ; 登入與錯誤必須先處理，不能讓後方的更新按鈕覆蓋阻擋訊息。
+    selfUpdate := GMU_ClassifyLauncherSelfUpdate(blocks,identity)
+    if selfUpdate.kind != "unknown"
+        return selfUpdate
     if stages.Length = 1 {
         result.kind := stages[1].kind
-        result.percent := stages[1].percent != "" ? stages[1].percent : statusPercent
+        result.percent := statusPercent
         result.evidence := stages[1].evidence
         return result
     }
     if buttons.Length = 1 && stages.Length = 0 {
         result.kind := buttons[1].kind, result.button := buttons[1].button, result.evidence := buttons[1].evidence
-    } else if !buttons.Length && !stages.Length && identity.launcherVersion = "3.2.0.2" {
+    } else if !buttons.Length && !stages.Length {
         ; 僅在完整畫面沒有動作按鈕或下載進度時補讀；不能用裁切排除第二個候選來製造唯一命中。
         result.retryPlayRegion := statusPercent = ""
     }
@@ -142,6 +142,8 @@ GMU_ClassifyLauncherSelfUpdate(blocks,identity) {
     for block in blocks {
         text := GMU_NormalizeOcr(GM_Value(block,"text",""))
         if GMU_BlockInRoi(block,identity,promptRoi) {
+            if RegExMatch(text,"^启动器更新失[敗败]|^launcherupdatefailed")
+                return {kind:"error",button:0,percent:"",evidence:text,identityKey:result.identityKey}
             if RegExMatch(text,"^启动器更新(?:已)?完成|^launcherupdate(?:is)?complete(?:d)?")
                 completed := true, result.evidence := text
             if RegExMatch(text,"^(?:发现|检测到|檢測到|有可用的|新版本)?启动器(?:有)?(?:新版本|更新)|^(?:发现|检测到|檢測到)启动器新版本|^launcher(?:update|newversion)")

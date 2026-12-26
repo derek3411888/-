@@ -143,6 +143,9 @@ GM_StartLauncherFlow() {
             Ready:GMHost_GetManagedGameHwnd,Now:MonotonicTickMs,Wait:(ms) => DllCall("Sleep","UInt",ms),
             BeforeLaunch:(*) => GMHost_RecheckStableDay(c),
             ReadKuro:GMHost_ReadKuroObservation, Play:(observed) => GMHost_PlayStableEntry(c,observed),
+            ReportProgress:(kind,percent) => WriteStep("啟動器更新",
+                (kind = "downloading" ? "下載中" : kind = "installing" ? "安裝中" : "驗證中")
+                (IsNumber(percent) ? " " Round(percent,2) "%" : "") "，等待完成"),
             StartupAlive:(*) => GMHost_StableStartupAlive(c),
             ReportWaiting:(*) => WriteStep("遊戲啟動等待","同一啟動程序仍存活；追加最多 120 秒等待遊戲／小更新畫面，不重開遊戲"),
             Launch:(path,command) => GMHost_RunStableEntry(c,path,command)}
@@ -199,18 +202,24 @@ GMHost_RunStableEntry(c,path,command) {
 
 GMHost_PlayStableEntry(c,observed) {
     ; 移動滑鼠後、按下前再核對意圖。跨日、已有遊戲視窗或遠端意圖改變時停止派送。
-    allowed := (*) => GMHost_StableIntent(c) = "RUN" && c.install.provider = "kuro"
+    label := GM_StableActionLabel(observed.kind)
+    if label = "" || !GM_Value(observed,"identityVerified",false)
+        return false
+    allowed := (*) => GMHost_StableIntent(c) = "RUN" && GMU_HasKuroUi(c.install)
         && Floor((RC_UnixMs()+28800000)/86400000) = c.stableGateDay && !GMHost_GetManagedGameHwnd()
     hooks := {CanAct:allowed,InspectWindow:GMHost_InspectLauncherWindow,
-        PrepareWindow:(hwnd,pid) => PrepareVerifiedWindowForInput(hwnd,pid,"官方啟動器進入遊戲"),
-        ClickPoint:(hwnd,x,y,pid) => ClickVerifiedWindowClientPoint(hwnd,x,y,pid,"官方啟動器進入遊戲",allowed)}
+        PrepareWindow:(hwnd,pid) => PrepareVerifiedWindowForInput(hwnd,pid,"官方啟動器" label),
+        ClickPoint:(hwnd,x,y,pid) => ClickVerifiedWindowClientPoint(hwnd,x,y,pid,"官方啟動器" label,allowed)}
     ; 只記錄已通過兩次確認的按鈕與送出結果，不把帳號或整頁辨識內容寫入日誌。
-    if observed.kind != "play"
-        return false
     clicked := GMU_ClickLauncherVerified(c.install,observed.target,observed,hooks)
-    WriteLog("庫洛啟動器 " observed.launcherVersion "：兩次確認進入遊戲按鈕，位置="
+    if clicked && observed.kind = "play" {
+        ; Steam 的派送程序常在顯示介面前退出。等待遊戲時以實際接收按鍵的
+        ; 啟動器及其建立時間確認是否仍存活，沿用一次性的延長等待。
+        c.stableEntryPid := observed.target.pid, c.stableEntryStarted := observed.target.started
+    }
+    WriteLog(c.install.provider " 庫洛啟動器 " observed.launcherVersion "：兩次確認「" label "」按鈕，位置="
         Round(observed.button.x) "," Round(observed.button.y)
-        (clicked ? "，已點擊一次，等待遊戲視窗" : "，安全檢查未通過，未確認點擊"))
+        (clicked ? (observed.kind = "play" ? "，已點擊一次，等待遊戲視窗" : "，已點擊一次，等待更新進度") : "，安全檢查未通過，未確認點擊"))
     return clicked
 }
 
@@ -416,6 +425,7 @@ GMHost_ReadInput(c) {
                 checkedAt:n["checkedAtUtcMs"] = "" ? 0 : Number(n["checkedAtUtcMs"]),freshForRelease:n["freshForRelease"] = "1",sourceUrl:n["sourceUrl"],gameVersion:n["gameVersion"]}
         c.install := {provider:i["provider"],appId:i["appId"] = "" ? 0 : Integer(i["appId"]),gameRoot:i["gameRoot"],launcherPath:i["launcherPath"],
             fingerprint:i["fingerprint"],identityVerified:InStr(i["evidence"],"installation-files-verified") > 0,
+            steamKuro:InStr(i["evidence"],"steam-kuro-launcher") > 0,
             kuroGames:InStr(i["evidence"],"kuro-games-aki") > 0,launchAdapterReady:false,updateAdapterReady:false}
         c.install.launchAdapterReady := GMHost_LauncherStartReady(c.install)
         ; 目前的自動化能力包含：精確啟動已驗證的 Steam／官方啟動器，
@@ -513,7 +523,7 @@ GMHost_ApplyEffect(action) {
             c.lastObserveTick := MonotonicTickMs()
             if c.state.phase = "WAIT_SERVER"
                 GMHost_ObserveWaitingGame()
-            else if c.install.provider = "kuro" && c.install.launchAdapterReady
+            else if GMU_HasKuroUi(c.install) && c.install.launchAdapterReady && !GMHost_GetManagedGameHwnd()
                 GMHost_ObserveKuroLauncher()
         }
     } else if action.type = "stop"
@@ -879,6 +889,10 @@ GMHost_GetManagedGameHwnd() {
     if !IsObject(c) || !GM_Value(c.install,"identityVerified",false) || GM_Value(c.install,"gameRoot","") = ""
         return 0
     expected := GMHost_CanonicalPath(c.install.gameRoot "\Client\Binaries\Win64\Client-Win64-Shipping.exe")
+    ; 首次下載時遊戲本體可以尚未存在。下載完成後仍須是原先選定的實體路徑。
+    if expected = "" || (GM_Value(c.install,"steamKuro",false)
+        && expected != c.install.gameRoot "\Client\Binaries\Win64\Client-Win64-Shipping.exe")
+        return 0
     candidates := []
     for hwnd in WinGetList("ahk_exe Client-Win64-Shipping.exe ahk_class UnrealWindow")
         candidates.Push(GMHost_ReadGameCandidate(hwnd))
@@ -964,21 +978,23 @@ GMHost_ReadKuroPlayRegion(frame,engine,identity) {
     roi := identity.layout.button
     left := Ceil(frame.width*roi.left), top := Ceil(frame.height*roi.top)
     width := Floor(frame.width*roi.right)-left, height := Floor(frame.height*roi.bottom)-top
-    image := ImagePutEncodedBuffer({Buffer:frame,crop:[left,top,width,height]},"png")
+    ; Steam 3.2.0.3 的細字以兩倍尺寸補讀，算回原客戶區的點擊位置。
+    zoom := identity.launcherVersion = "3.2.0.3" ? 2 : 1
+    image := ImagePutEncodedBuffer({Buffer:frame,crop:[left,top,width,height],scale:zoom},"png")
     raw := engine.ocr_from_binary(image,image.Size,0,true)
     blocks := []
     for block in raw {
         if block.HasOwnProp("boxPoint") && block.boxPoint.Length >= 3
-            blocks.Push({text:block.text,left:left+block.boxPoint[1].x,top:top+block.boxPoint[1].y,
-                right:left+block.boxPoint[3].x,bottom:top+block.boxPoint[3].y})
+            blocks.Push({text:block.text,left:left+block.boxPoint[1].x/zoom,top:top+block.boxPoint[1].y/zoom,
+                right:left+block.boxPoint[3].x/zoom,bottom:top+block.boxPoint[3].y/zoom})
     }
     return GMU_ClassifyLauncher(blocks,identity)
 }
 
 GMHost_ReadKuroObservation() {
-    global GM_CONTROLLER
+    global GM_CONTROLLER, TOOLTIP_UNTIL_TICK
     c := GM_CONTROLLER, install := c.install, unknown := {phase:"unknown",observedAt:RC_UnixMs()}
-    if !GMHost_LauncherStartReady(install)
+    if !GMU_HasKuroUi(install) || !GMHost_LauncherStartReady(install)
         return unknown
     candidates := []
     for exe in ["launcher.exe","launcher_main.exe"] {
@@ -1010,27 +1026,28 @@ GMHost_ReadKuroObservation() {
         ; 官方啟動器內容由 GPU/WebView 繪製，背景 Window/PrintWindow 擷取可能只得到
         ; 空殼。僅在精確 PID/路徑/前景驗證通過後擷取實際螢幕客戶區，OCR 與後續
         ; 實體滑鼠點擊才能看見同一個使用者畫面。
+        ; 收起腳本自身的提示，避免游標停在按鈕旁時遮擋文字。長時間下載期間
+        ; 每個樣本直接使用記憶體 PNG，不必反覆寫入及刪除暫存截圖。
+        if TOOLTIP_UNTIL_TICK
+            ClearTipIfMatched(TOOLTIP_UNTIL_TICK)
         frame := ImagePutBuffer({Screenshot:[captureX,captureY,captureW,captureH]})
-        temp := RuntimeFiles_NewImagePath("kuro_update"), blocks := []
-        try {
-            ImagePutFile(frame,temp)
-            if !IsObject(c.ocrEngine)
-                c.ocrEngine := RapidOcr()
-            rawBlocks := c.ocrEngine.ocr_from_file(temp,,true)
-        } finally {
-            if FileExist(temp)
-                FileDelete(temp)
-        }
+        image := ImagePutEncodedBuffer({Buffer:frame},"png"), blocks := []
+        if !IsObject(c.ocrEngine)
+            c.ocrEngine := RapidOcr()
+        rawBlocks := c.ocrEngine.ocr_from_binary(image,image.Size,0,true)
         for block in rawBlocks {
             if block.HasOwnProp("boxPoint") && block.boxPoint.Length >= 3
                 blocks.Push({text:block.text,left:block.boxPoint[1].x,top:block.boxPoint[1].y,right:block.boxPoint[3].x,bottom:block.boxPoint[3].y})
         }
+        ; provider 描述眼前的庫洛介面，派送途徑仍由 install.provider 決定。
         identity := {key:target.pid ":" target.started ":" target.hwnd,provider:"kuro",verified:true,clientWidth:frame.width,clientHeight:frame.height,
+            steamKuro:install.provider = "steam" && GM_Value(install,"steamKuro",false),
             launcherVersion:layout.launcherVersion,layout:layout}
         classified := GMU_ClassifyLauncher(blocks,identity)
         if GM_Value(classified,"retryPlayRegion",false) {
             retry := GMHost_ReadKuroPlayRegion(frame,c.ocrEngine,identity)
-            if retry.kind = "play"
+            ; 裁切畫面只補讀右下角，不可單憑局部文字確認彈窗或重啟啟動器。
+            if InStr(",play,update,download,resume,downloading,installing,verifying,","," retry.kind ",",true)
                 classified := retry
         }
         ; 任一辨識階段若換了程序、失焦或客戶區尺寸改變，捨棄整次樣本。
@@ -1076,7 +1093,7 @@ GMHost_ObserveKuroLauncher() {
     if token != GM_Value(c,"lastKuroProgress","")
         c.noProgressMs := 0, c.lastKuroProgress := token
     c.observation := observed
-    if !IsObject(observed.button) {
+    if !IsObject(observed.button) || GM_StableActionLabel(observed.kind) = "" {
         c.lastKuroButton := 0
         return
     }

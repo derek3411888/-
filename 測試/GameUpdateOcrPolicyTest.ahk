@@ -5,6 +5,7 @@ GMTest_Run(TestMaintenanceOcr)
 TestMaintenanceOcr() {
     TestKuroSelfUpdateDialog()
     TestObservedKuroPlayAlias()
+    TestSteamUpdateButton()
     identity := {key:"game-p1-h1",provider:"kuro",clientWidth:1280,clientHeight:720,verified:true}
     for text in ["無法連接伺服器，請檢查網路","網路異常","连接超时","正在更新游戏","維護公告","Server connection timed out",""] {
         result := GMU_ClassifyMaintenance([OcrFixture(text)],identity)
@@ -73,6 +74,35 @@ TestMaintenanceOcr() {
         "current official launcher version can use the constrained built-in OCR layout")
 }
 
+TestSteamUpdateButton() {
+    ; 3.2.0.3 實機的倒數與百分比在同一個文字框，不能把秒數併入下載百分比。
+    id := {key:"steam-ui",provider:"kuro",clientWidth:1308,clientHeight:784,
+        verified:true,launcherVersion:"3.2.0.3",layout:GMU_DefaultKuroLayout("3.2.0.3")}
+    action := {text:"业下载中",left:1055,top:666,right:1173,bottom:707}
+    status := {text:"00:08:05 57.83%",left:1116,top:723,right:1266,bottom:744}
+    ; 下載結束後 3.2.0.3 全畫面與兩種裁切均漏掉最後一字。只認實測的 Steam 介面。
+    id.steamKuro := true
+    action.text := "進入游"
+    GMTest_Assert(GMU_ClassifyLauncher([action],id).kind = "play","Steam 實測漏字可進入遊戲")
+    GMTest_Assert(GMU_ClassifyLauncher([action,action.Clone()],id).kind = "unknown","兩個按鈕不點擊")
+    action.text := "進入游公告"
+    GMTest_Assert(GMU_ClassifyLauncher([action],id).kind = "unknown","不接受前綴")
+    for text in ["业下载中","下載中","暫停下載","正在下載"] {
+        action.text := text
+        hit := GMU_ClassifyLauncher([action,status],id)
+        GMTest_Assert(hit.kind = "downloading" && !hit.button && hit.percent = 57.83,"下載中不能點擊：" text)
+    }
+    for pair in [["立即更新","update"],["遊戲更新","update"],["開始下載","download"],["繼續更新","resume"],["進入遊戲","play"],["Update Game","update"]] {
+        action.text := pair[1]
+        hit := GMU_ClassifyLauncher([action],id)
+        GMTest_Assert(hit.kind = pair[2] && IsObject(hit.button),"Steam 操作：" pair[1])
+    }
+    for text in ["暫停下載","驗證中","正在更新","更新失敗","請登入","版本更新公告","下載資源包說明"] {
+        action.text := text
+        GMTest_Assert(!GMU_ClassifyLauncher([action],id).button,"不可點擊：" text)
+    }
+}
+
 TestObservedKuroPlayAlias() {
     identity := {key:"verified-launcher",provider:"kuro",clientWidth:1280,clientHeight:720,
         verified:true,launcherVersion:"2.6.5.0",layout:GMU_DefaultKuroLayout("2.6.5.0")}
@@ -132,6 +162,10 @@ TestKuroSelfUpdateDialog() {
     GMTest_Assert(result.kind = "launcher_restart" && IsObject(result.button),"explicit completed self-update can restart its launcher")
     context.text := "啟動器更新失敗，請重試"
     GMTest_Assert(GMU_ClassifyLauncher([context,button],identity).kind != "launcher_restart","failed update never accepts a restart-complete action")
+    ; 更新失敗時的「確認」只能由使用者處理，不是啟動下一次下載的訊號。
+    button.text := "確認"
+    GMTest_Assert(GMU_ClassifyLauncher([context,button],identity).kind = "error","失敗彈窗不能當成更新提示")
+    button.text := "立即重啟"
     context.text := "遊戲版本更新公告"
     GMTest_Assert(GMU_ClassifyLauncher([context,button],identity).kind = "unknown","news cannot authorize launcher restart")
     identity.verified := false
