@@ -1,5 +1,21 @@
 const UIDS = ['MYDESKPC_60cf84ad1ea2', 'MYTUFPC_4e8bb5ec68f3'];
 export function companyView(raw) {
+  // 新版裝置直接回報心跳。只取直連欄位，避免舊橋接的離線快照、主控權、
+  // 設定與媒體覆蓋目前狀態。第一次發送前僅保留舊序號下限，不顯示舊命令。
+  if (raw?.directControlVersion === 1) {
+    const view = {
+      directControlVersion: 1, uid: raw.uid, computerName: raw.computerName,
+      status: raw.status, lastHeartbeat: raw.lastHeartbeat, payloadVersion: raw.payloadVersion,
+      directCursor: Math.max(raw.directCursor || 0, raw.nonce || 0, raw.lastAckNonce || 0),
+    };
+    if (raw.nonce > 0 && raw.directCommandNonce === raw.nonce) {
+      for (const field of ['nonce', 'desiredState', 'commandUpdatedAt', 'commandRequestId', 'commandHistory',
+        'lastAckNonce', 'lastAckState', 'lastAckAt', 'lastAckResult', 'lastAckDetail']) {
+        view[field] = raw[field];
+      }
+    }
+    return view;
+  }
   if (!raw?.companyBridge) return raw;
   return { ...(raw.companySnapshot || { uid: raw.uid, state: 'OFFLINE', lastHeartbeat: 0 }),
     companyBridge: raw.companyBridge, companyRequest: raw.companyRequest, companyReceipt: raw.companyReceipt };

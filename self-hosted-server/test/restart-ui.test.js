@@ -46,6 +46,38 @@ function companyHarness(overrides = {}) {
     setStored: (patch) => { stored = { ...stored, ...patch }; } };
 }
 
+test("Firebase 直連忽略舊橋接與舊命令，游標只用於配置新序號", async () => {
+  // 重現舊橋接離線、本機已處理到 151、Firebase 停在 147 的切換情境。
+  const raw = { uid: "PC", directControlVersion: 1, directCursor: 151, status: "RUN", lastHeartbeat: Date.now(),
+    companyBridge: { enabled: true, heartbeatAt: 1 }, companySnapshot: { status: "OFFLINE" },
+    selfHostedMode: "primary", nonce: 147, lastAckNonce: 146, desiredState: "STOP", remoteSettingsSchemaVersion: 1 };
+  const h = companyHarness(raw);
+  h.context.selectedClientData = () => bridge.companyView(raw);
+  h.context.toBoolean = Boolean;
+  vm.runInContext(functions(companySource, ["assertFirestoreControlWritable"]), h.context);
+  const view = h.context.selectedClientData();
+  assert.equal(view.companyBridge, undefined);
+  assert.equal(view.remoteSettingsSchemaVersion, undefined);
+  assert.equal(view.desiredState, undefined);
+  assert.equal(view.lastAckNonce, undefined);
+  assert.equal(h.context.pageFlow(view).PAUSE, true);
+  for (const [i, command] of ["PAUSE", "RUN", "STOP"].entries()) {
+    await h.send(command);
+    const patch = h.writes[i];
+    assert.equal(patch?.nonce, 152 + i);
+    assert.equal(patch.directCommandNonce, patch.nonce);
+    assert.equal(patch.desiredState, command);
+    assert.equal(patch.companyRequest, undefined);
+    Object.assign(raw, patch, { directCursor: patch.nonce });
+    assert.equal(h.context.pageFlow(bridge.companyView(raw)).pending, true);
+    Object.assign(raw, { status: command === "STOP" ? "OFFLINE" : command, lastAckNonce: patch.nonce, lastAckState: command });
+    h.setStored(raw);
+  }
+  await h.send("RUN");
+  assert.equal(h.writes.length, 3);
+  assert.equal(bridge.companyView({ ...raw, nonce: 155 }).desiredState, undefined);
+});
+
 test("GitHub Pages 的暫停和開始僅適用於相反狀態，停止不排入離線裝置", async () => {
   for (const [status, command] of [["RUN", "PAUSE"], ["PAUSE", "RUN"]]) {
     const h = companyHarness({ status });

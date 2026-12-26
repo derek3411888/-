@@ -111,6 +111,8 @@ RC_Init(cfgPath, onStateChangedCallback := "", onSettingsChangedCallback := "") 
     ; 自架端沿用相同 UID、nonce journal 與 callback。初次 URL／模式由下方
     ; Firestore discovery 欄位自動帶入，不要求使用者到執行端配對。
     RCSH_Init(cfgPath)
+    if (RCSH_TRANSPORT = "firestore")
+        RC_Log("控制來源為 GitHub Pages／Firebase 直連，僅接受暫停、恢復與停止")
 
     RC_StartupRestoreDesiredState()
 
@@ -169,7 +171,8 @@ RC_Start() {
         return
 
     RC_HeartbeatTick()
-    RC_CleanupLegacyMediaFields()
+    if (RCSH_TRANSPORT != "firestore")
+        RC_CleanupLegacyMediaFields()
     RC_PollCommandTick()
     SetTimer(RC_HeartbeatTick, RC_HEARTBEAT_INTERVAL_MS)
     SetTimer(RC_PollCommandTick, RC_POLL_INTERVAL_MS)
@@ -187,6 +190,8 @@ RC_Shutdown(cleanFinalExit := false) {
     try RC_FinalizeActiveStopAck("shutdown", false)
     try RC_TryFlushPendingCommandAck("shutdown")
     RC_PatchClientState("OFFLINE", true)
+    if (RCSH_TRANSPORT = "firestore")
+        return
     try RCSH_Shutdown()
     if (cleanFinalExit && RC_CLEAR_SNAPSHOT_ON_CLEAN_EXIT)
         RC_DeleteRuntimeSnapshot()
@@ -279,6 +284,8 @@ RC_BuildStringArrayJson(values) {
 RC_PublishRuntimeSnapshot(dataUri, capturedAt, reason := "", width := 0, height := 0, level := "INFO") {
     global RC_ENABLED, RC_UID
     if !RC_ENABLED
+        return false
+    if (RCSH_TRANSPORT = "firestore")
         return false
     selfHostedOk := RCSH_IsAvailable()
         ? RCSH_PublishRuntimeSnapshot(dataUri, capturedAt, reason, width, height, level) : false
@@ -1496,6 +1503,31 @@ RC_ReadServerSwitchNotifyStatus() {
     }
 }
 
+; GitHub Pages 只需最小心跳。遮罩保留舊橋接資料與同時送達的命令，
+; 不把螢幕、日誌、設定或路徑上傳。游標只供網頁配置下一個序號，不代表 ACK。
+RC_PatchDirectHeartbeat(state, nowMs) {
+    global RC_UID, RC_LAST_NONCE, PAYLOAD_BUILD_VERSION, RC_LAST_HEARTBEAT_OK, RC_LAST_ERROR_MSG
+    fields := Map("uid", RC_UID, "computerName", A_ComputerName, "status", state,
+        "lastHeartbeat", nowMs, "payloadVersion", String(PAYLOAD_BUILD_VERSION),
+        "directControlVersion", 1, "directCursor", RC_LAST_NONCE)
+    url := RC_ClientDocUrl() "&mask.fieldPaths=lastHeartbeat"
+    body := '{"fields":{'
+    for name, value in fields {
+        url .= "&updateMask.fieldPaths=" name
+        body .= (A_Index > 1 ? "," : "") '"' name '":'
+        body .= (Type(value) = "Integer" ? '{"integerValue":"' value '"}'
+            : '{"stringValue":"' RC_JsonEsc(value) '"}')
+    }
+    r := RC_HttpRequest("PATCH", url, body "}}")
+    if r.ok {
+        RC_LAST_HEARTBEAT_OK := nowMs
+        return true
+    }
+    RC_LAST_ERROR_MSG := r.msg
+    RC_Log("Firebase 心跳失敗：" r.msg, "WARN")
+    return false
+}
+
 RC_PatchClientState(state, isShutdown) {
     global RC_LAST_HEARTBEAT_OK, RC_LAST_ERROR_MSG
     global RC_LAST_EVENT_AT, RC_RECENT_EVENTS
@@ -1504,6 +1536,8 @@ RC_PatchClientState(state, isShutdown) {
     global SCREEN_RECORDING_ENABLED, __SCREEN_RECORDING_ACTIVE, __SCREEN_RECORDING_PID
     global PAYLOAD_BUILD_VERSION
     nowMs := RC_UnixMs()
+    if (RCSH_TRANSPORT = "firestore")
+        return RC_PatchDirectHeartbeat(state, nowMs)
     recentLog := SupportLog_CurrentSummary()
     selfHostedOk := RCSH_IsAvailable() ? RCSH_SendHeartbeat(state, recentLog) : false
     if (RCSH_IsPrimary() && !RCSH_ShouldWriteFirestore())
@@ -2203,10 +2237,15 @@ RC_SendCommandAckHttp(ack) {
         preflightUrl .= "&mask.fieldPaths=lastAckServerIndex"
         preflightUrl .= "&mask.fieldPaths=lastAckServerName"
         preflightUrl .= "&mask.fieldPaths=lastAckAt"
+        if (RCSH_TRANSPORT = "firestore")
+            preflightUrl .= "&mask.fieldPaths=directCommandNonce"
         preflight := RC_HttpRequest("GET", preflightUrl, "")
         if !preflight.ok
             return preflight
 
+        ; 切換前留存的自架回覆不能被寫成新指令的 ACK。
+        if (RCSH_TRANSPORT = "firestore" && RC_JsonGetInteger(preflight.body, "directCommandNonce", 0) != ack.nonce)
+            return { ok: true, status: 200, skipped: true, skipReason: "not_current_direct_command" }
         updateTime := RC_JsonGetDocumentUpdateTime(preflight.body)
         encodedUpdateTime := RC_EncodeFirestoreUpdateTime(updateTime)
         if (encodedUpdateTime = "") {
@@ -2423,6 +2462,23 @@ RC_PatchSettingsAck(revision, resultCode, resultDetail, applied, ackAt := 0) {
 }
 
 RC_FirestoreGetClientDoc() {
+    ; 僅接受新版頁面在同一筆交易寫入的指令。舊命令、設定及自架切換欄位
+    ; 都不能在下次開機時觸發操作，即使舊文件的序號高於本機游標。
+    if (RCSH_TRANSPORT = "firestore") {
+        url := RC_ClientDocUrl() "&mask.fieldPaths=directCommandNonce&mask.fieldPaths=nonce"
+        url .= "&mask.fieldPaths=desiredState&mask.fieldPaths=lastAckNonce&mask.fieldPaths=lastAckState"
+        r := RC_HttpRequest("GET", url, "")
+        if !r.ok {
+            if (r.status != 404)
+                RC_Log("Firebase 命令讀取失敗：" r.msg, "WARN")
+            return ""
+        }
+        nonce := RC_JsonGetInteger(r.body, "nonce", 0)
+        if (nonce <= 0 || nonce != RC_JsonGetInteger(r.body, "directCommandNonce", 0))
+            return ""
+        state := RC_JsonGetString(r.body, "desiredState")
+        return (state = "RUN" || state = "PAUSE" || state = "STOP") ? r.body : ""
+    }
     ; 命令與遠端設定共用原有這一次 GET，不增加 Firestore 讀取次數。
     url := RC_ClientDocUrl()
     url .= "&mask.fieldPaths=desiredState"
@@ -2582,7 +2638,9 @@ RC_EnsureRemoteControlDefaults(cfgPath) {
         if (RCSH_IsSelfHostOnly(cfgPath) && (key = "project_id" || key = "api_key" || key = "collection"))
             continue
         cur := RC_IniReadSafe(cfgPath, "remote_control", key, sentinel)
-        if (cur = sentinel) {
+        ; 曾移除雲端欄位的安裝可能留下空字串，只補回連線必需的值。
+        if (cur = sentinel || (RCSH_TRANSPORT = "firestore" && Trim(cur) = ""
+            && (key = "project_id" || key = "api_key" || key = "collection"))) {
             try {
                 IniWrite(defaultVal, cfgPath, "remote_control", key)
                 wrote += 1

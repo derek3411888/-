@@ -42,6 +42,12 @@ RCSH_Init(cfgPath) {
     global RCSH_FIRESTORE_FALLBACK_UNTIL, RCSH_DEVICE_TOKEN, RCSH_ENROLLED
     global RCSH_DEFAULT_SERVER_URL, RCSH_TRANSPORT
 
+    ; 直連由入口指定，必須在補設定、讀取憑證與連線註冊之前分流。
+    if (RCSH_TRANSPORT = "firestore") {
+        RCSH_MODE := "disabled"
+        RCSH_SERVER_URL := ""
+        return
+    }
     RCSH_CFG_PATH := cfgPath
     RCSH_TRANSPORT := RCSH_IsSelfHostOnly(cfgPath) ? "selfhost_only" : "migration"
     RCSH_EnsureDefaults(cfgPath)
@@ -110,6 +116,8 @@ RCSH_EnsureDefaults(cfgPath) {
 
 RCSH_IsSelfHostOnly(cfgPath := "") {
     global RCSH_TRANSPORT
+    if (RCSH_TRANSPORT = "firestore")
+        return false
     transport := cfgPath != ""
         ? RC_IniReadSafe(cfgPath, "self_hosted", "transport", "migration") : RCSH_TRANSPORT
     return StrLower(Trim(transport, " `t`r`n")) = "selfhost_only"
@@ -137,7 +145,7 @@ RCSH_ProcessDiscoveryResponse(resp) {
     global RCSH_FIRESTORE_FALLBACK_UNTIL
     ; Explicit local retirement cannot be undone by old discovery or a server
     ; fallback response. Endpoint changes require an explicit local config update.
-    if (RCSH_IsSelfHostOnly() || resp = "" || RCSH_CFG_PATH = "")
+    if (RCSH_TRANSPORT = "firestore" || RCSH_IsSelfHostOnly() || resp = "" || RCSH_CFG_PATH = "")
         return false
 
     discoveredUrl := RCSH_NormalizeServerUrl(RC_JsonGetString(resp, "selfHostedServerUrl"))

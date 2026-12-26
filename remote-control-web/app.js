@@ -1,6 +1,6 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-app.js";
 import { attachMaintenanceUI, maintenanceViewModel } from "./game-maintenance-view.js?v=maintenance-preview-v2";
-import { companyView, assertCompanyReady, companyRequestUpdate, companyRequestStatus } from "./company-bridge-client.js?v=1";
+import { companyView, assertCompanyReady, companyRequestUpdate, companyRequestStatus } from "./company-bridge-client.js?v=2";
 import {
   collection,
   doc,
@@ -32,7 +32,7 @@ const COMMAND_HISTORY_LIMIT = 30;
 const SETTINGS_SCHEMA_VERSION = 1;
 const SUPPORTED_SERVERS = ["America", "Europe", "Asia", "HMT(HK,MO,TW)", "SEA"];
 const MAX_REMOTE_SERVERS = SUPPORTED_SERVERS.length;
-const WEB_BUILD = "pages-20261225-1";
+const WEB_BUILD = "pages-20261226-1";
 const CODEX_SUPPORT_DOC_ID = "__codex_support";
 const COMPANY_CODEX_ENABLED = false;
 const CODEX_SUPPORT_ACTION = "QUEUE_MESSAGE_V1";
@@ -800,7 +800,7 @@ async function cleanupStaleClients() {
   try {
     const now = Date.now();
     for (const [id, data] of cache.entries()) {
-      if (data.companyBridge) continue;
+      if (data.companyBridge || data.directControlVersion) continue;
       if (!isPastStaleClientRetention(data, now)) continue;
 
       // 網頁剛開啟時先觀察 10 分鐘。若裝置只是系統時鐘錯誤但仍持續心跳，
@@ -817,7 +817,7 @@ async function cleanupStaleClients() {
           if (!current.exists()) return false;
 
           const currentData = current.data();
-          if (currentData.companyBridge) return false;
+          if (currentData.companyBridge || currentData.directControlVersion) return false;
           if (String(readField(currentData, "uid", "")) !== id) return false;
           if (!isPastStaleClientRetention(currentData)) return false;
 
@@ -1510,7 +1510,7 @@ function selectedClientData() {
 }
 
 function currentMediaData() {
-  if (selectedClientData()?.companyBridge) return null; // Never present a retired Firestore image as current.
+  if (selectedClientData()?.companyBridge || selectedClientData()?.directControlVersion) return null; // Never present a retired Firestore image as current.
   const id = pcDropdown.value;
   if (!id || selectedMediaClientId !== id) return null;
   return selectedMediaData;
@@ -1544,7 +1544,7 @@ function startSelectedMediaSubscription(force = false) {
   const id = pcDropdown.value;
   // 只有使用者真的正在看總覽時才維持 media listener；背景分頁不消耗
   // 每分鐘快照的 Firestore reads / outbound data transfer。
-  if (activeView !== "overview" || document.hidden || selectedClientData()?.companyBridge) {
+  if (activeView !== "overview" || document.hidden || selectedClientData()?.companyBridge || selectedClientData()?.directControlVersion) {
     if (stopSelectedMediaListener) stopSelectedMediaListener();
     stopSelectedMediaListener = null;
     selectedMediaClientId = "";
@@ -2851,7 +2851,7 @@ async function reconcileClientHistory(id) {
   if (!id || reconcileInFlightFor) return;
   const cachedData = cache.get(id);
   if (!cachedData) return;
-  if (cachedData.companyBridge) return;
+  if (cachedData.companyBridge || cachedData.directControlVersion) return;
   const cachedBefore = readCommandHistory(cachedData);
   if (cachedBefore.length === 0) return;
   const cachedAfter = cachedBefore.map((entry) => deriveHistoryEntry(entry, cachedData));
@@ -2865,7 +2865,8 @@ async function reconcileClientHistory(id) {
       const snap = await transaction.get(ref);
       if (!snap.exists()) return null;
 
-      const data = snap.data();
+      const data = companyView(snap.data());
+      if (data.directControlVersion || data.companyBridge) return null;
       const before = readCommandHistory(data);
       if (before.length === 0) return { data, changed: false };
 
@@ -3053,6 +3054,7 @@ async function sendCommand(state, payload = {}) {
       const raw = current.data();
       const data = companyView(raw);
       assertFirestoreControlWritable(data);
+      if (data.directControlVersion && !basic) throw commandValidationError("UNSUPPORTED_CLIENT", "直連僅支援開始、暫停與停止。");
       if (commandState === "RESTART_UPDATE") {
         if (!supportsRemoteRestart(data)) {
           throw commandValidationError("UNSUPPORTED_CLIENT", "執行端尚未回報安全重新啟動能力，請先更新 Payload。");
@@ -3125,7 +3127,8 @@ async function sendCommand(state, payload = {}) {
         return { nextNonce: currentNonce, data };
       }
       if (pending && commandState !== "STOP") throw commandValidationError("COMMAND_PENDING", "上一筆命令尚未 ACK，不能覆蓋；仍可使用關閉腳本。");
-      const nextNonce = Math.max(currentNonce, ackNonce) + 1;
+      // 切回 Firebase 時，本機已處理的命令可能超過舊文件。只調高下一個序號，不合成回覆。
+      const nextNonce = Math.max(currentNonce, ackNonce, toInteger(data.directCursor, 0)) + 1;
       const reconciled = deriveCommandHistory(data, sentAt).map((entry) => pending && entry.commandNonce === currentNonce
         ? { ...entry, status: "SUPERSEDED", statusUpdatedAt: sentAt, statusReason: "STOP_PRIORITY" } : entry);
       const newEntry = {
@@ -3154,6 +3157,8 @@ async function sendCommand(state, payload = {}) {
       transaction.update(ref, {
         desiredState: commandState,
         nonce: nextNonce,
+        // 裝置只接受同一筆交易標記的直連命令，避免重播切換前的指令。
+        ...(data.directControlVersion === 1 ? { directCommandNonce: nextNonce } : {}),
         requestedServerIndex,
         requestedServerName,
         commandUpdatedAt: sentAt,

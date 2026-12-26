@@ -157,8 +157,8 @@ global WUTHERING_STARTUP_WAIT_SEC := 45
 global WUTHERING_UPDATE_RECOVERY_WAIT_SEC := 300
 global WUTHERING_NO_WINDOW_TOLERANCE := 3
 global WUTHERING_NO_WINDOW_RESTART_SEC := 180
-global PAYLOAD_BUILD_VERSION := "5.46"
-global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.60"
+global PAYLOAD_BUILD_VERSION := "5.47"
+global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.61"
 global LAST_INPUT_ACTIVATION_FAILURE_CODE := ""
 global LAST_INPUT_ACTIVATION_FAILURE_DETAIL := ""
 global SERVER_SCHEDULE_ENABLED := false
@@ -2341,6 +2341,9 @@ if PerformanceTelemetry_Start(CFG_FILE)
     WriteLog("效能分析採集器已在低優先權背景程序啟動（本機 2 秒取樣、自架端分鐘彙整）")
 else
     WriteLog("效能分析採集器未能啟動；不影響鋤地、錄影或遠端控制", "WARN")
+; 正式版啟動時直接連往 GitHub Pages 所用的 Firestore，保留既有自架設定供回復。
+; 僅影響新程序，仍尊重 remote_control.enabled 與原裝置的命令進度。
+RCSH_TRANSPORT := "firestore"
 REMOTE_CONTROL_ACTIVE := RC_Init(CFG_FILE, "OnRemoteControlStateChanged", "OnRemoteControlSettingsChanged")
 ; 沒有 restart／nextserver handoff 參數代表使用者明確開始新的日循環；這是解除
 ; 前次 durable PAUSE 的安全入口。接手程序則保留 PAUSE，直到網頁送出較新 RUN nonce。
@@ -9490,7 +9493,7 @@ CaptureRuntimeSnapshot(reason := "定時快照", preserveErrorCopy := false) {
         ; 避免錯誤連發時消耗免費寫入與對外流量額度。
         canPublishRemote := (__RUNTIME_LAST_REMOTE_SNAPSHOT_TICK <= 0
             || MonotonicTickMs() - __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK >= 60000)
-        if (REMOTE_CONTROL_ACTIVE && canPublishRemote) {
+        if (REMOTE_CONTROL_ACTIVE && canPublishRemote && RCSH_TRANSPORT != "firestore") {
             __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK := MonotonicTickMs()
             base64 := ImagePutBase64(latestPath)
             dataUri := "data:image/jpeg;base64," base64
