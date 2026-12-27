@@ -157,8 +157,8 @@ global WUTHERING_STARTUP_WAIT_SEC := 45
 global WUTHERING_UPDATE_RECOVERY_WAIT_SEC := 300
 global WUTHERING_NO_WINDOW_TOLERANCE := 3
 global WUTHERING_NO_WINDOW_RESTART_SEC := 180
-global PAYLOAD_BUILD_VERSION := "5.48"
-global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.62"
+global PAYLOAD_BUILD_VERSION := "5.49"
+global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.63"
 global LAST_INPUT_ACTIVATION_FAILURE_CODE := ""
 global LAST_INPUT_ACTIVATION_FAILURE_DETAIL := ""
 global SERVER_SCHEDULE_ENABLED := false
@@ -175,6 +175,8 @@ global SERVER_SWITCH_LIVE_TEST_RETRY_COUNT := 0
 global SERVER_SWITCH_LIVE_TEST_SCROLL_COUNTS := Map("up", 0, "down", 0)
 global SERVER_COMPLETED_CYCLE_MAP := Map()  ; 記錄各伺服器在當日循環的完成狀態
 global SERVER_SWITCH_NOTIFY_SECTION := "server_switch_notify"
+; 只存於這支主腳本。INI 內的舊確認紀錄與下個伺服器索引都不能證明本次登入。
+global SERVER_LOGIN_PROOF := 0
 global REMOTE_CONTROL_ACTIVE := false
 global REMOTE_PAUSE_WAITING := false
 global __SOFT_PAUSE_STARTED_TICK := 0
@@ -2522,6 +2524,7 @@ updateRecoveryActive := false
 updateRecoveryStartTick := 0
 noWindowLoopCount := 0
 noWindowSinceTick := 0
+deferredRecording := false
 
 if (gate.mode = "managed_update") {
     managedUpdateResult := GM_RunManagedUpdate()
@@ -2531,7 +2534,13 @@ if (gate.mode = "managed_update") {
 } else {
     if !EnsureWutheringRunning()
         ExitApp
-    if !isRestart
+    ; MYTUF 的網路錄影位置可能花二十多秒才回報無法寫入。
+    ; 已有錄影照常接管；排程需要選服且要新開網路錄影時，先搶在遊戲自動進場前核對區服。
+    deferredRecording := CURRENT_SERVER_TARGET != "" && SCREEN_RECORDING_ENABLED
+        && !__SCREEN_RECORDING_ACTIVE && SubStr(SCREEN_RECORDING_OUTPUT_DIR,1,2) = "\\"
+    if deferredRecording
+        WriteLog("排程登入優先，網路錄影延至完成選服與連接後啟動")
+    else if !isRestart
         TryStartScreenRecording("主流程開始")
     else if AttachManagedScreenRecordingOnRestart("重啟模式接管")
         WriteLog("重啟模式：已接管既有錄影，不重新觸發錄影啟動")
@@ -2614,6 +2623,12 @@ loop {
     break
 }
 ; 排程只在確認登入頁後切服，連接前仍須重新驗證。
+; 直接進入主畫面只代表遊戲可操作，不能由「下一服是 Asia」反推目前角色就在 Asia。
+scheduledLogin := 0
+if CURRENT_SERVER_TARGET != "" && !loginDetected {
+    RejectScheduledLogin("未經登入頁選服就到達 " detectState)
+    return
+}
 serverSwitchOk := true
 if (loginDetected) {
     hwndLogin := GetWutheringGameHwnd()
@@ -2627,6 +2642,11 @@ if (loginDetected) {
                 ExitApp
         }
         maintenanceScheduleToken := GM_LoginScheduleToken()
+        if CURRENT_SERVER_TARGET != "" {
+            ; 在切服前綁定目標、日循環及原始遊戲程序，後續依然要通過選服和連接前兩次 OCR。
+            scheduledLogin := {target:CURRENT_SERVER_TARGET,cycle:GetCurrentServerCycleKey(),
+                token:maintenanceScheduleToken,hwnd:hwndLogin,identity:GMHost_GameIdentityKey(hwndLogin)}
+        }
         serverSwitchOk := TrySelectScheduledServer(hwndLogin)
         if serverSwitchOk
             GM_ConfirmLoginSchedule(maintenanceScheduleToken)
@@ -2647,7 +2667,7 @@ if (loginDetected) {
     }
 
 }
-; 原已在主畫面只做穩定驗證；未知狀態不授權連接。
+; 僅沒有排程目標時可直接沿用原有主畫面。
 ; 前景請求只能沿用剛通過排程驗證的視窗與當時的識別，不將授權帶給重建的視窗。
 gameHwnd := loginDetected ? hwndLogin : GetWutheringGameHwnd()
 gameReadyResult := loginDetected ? WaitGameReadyAfterConnect(gameHwnd,,,CURRENT_SERVER_TARGET != "" ? maintenanceScheduleToken : "")
@@ -2684,10 +2704,16 @@ if !gameReadyResult.ok {
         "ERROR", CRASH_RESTART_MODE, "GAME_READY_CHECK_TIMEOUT", "遊戲可操作驗證")
     return
 }
+if !ScheduledLoginMatches(scheduledLogin,gameReadyResult.phase) {
+    RejectScheduledLogin("連接後的目標、輪次或遊戲視窗與選服時不符")
+    return
+}
 WriteStep("遊戲可操作驗證","同一視窗及程序連續通過主畫面模板")
 ResetForegroundInputFailureStreak("遊戲主畫面驗證通過")
 if !GM_WaitForLoginGate()
     ExitApp
+if deferredRecording
+    TryStartScreenRecording("排程已確認區服並進入遊戲")
 GM_MarkReady()
 if (gate.mode = "managed_update") {
     TryStartScreenRecording("版本更新完成，遊戲主畫面已驗證")
@@ -2714,9 +2740,15 @@ loop {
             return
         if REMOTE_CONTROL_ACTIVE && RC_IsPaused()
             continue
-        Run(lrmcCmd)
-        break
+        ; 錄影、通知或暫停恢復可能跨過換服或換日。最後一次檢查通過才派送並授權本輪收尾。
+        if ScheduledLoginMatches(scheduledLogin,gameReadyResult.phase) {
+            Run(lrmcCmd)
+            SERVER_LOGIN_PROOF := scheduledLogin
+            break
+        }
     } finally Critical(lrmcLaunchCritical)
+    RejectScheduledLogin("交接前的區服驗證已失效")
+    return
 }
 ShowTip("🟢 已啟動 LRMC 管理腳本", 3000)
 
@@ -4001,7 +4033,7 @@ CrashWatcherTick() {
 ;    遊戲主視窗穩定後只做一次「不啟用、不縮放、不改 Z-order」的右上角定位；
 ;    其餘辨識期間只做背景擷取，除了真正命中並操作 UI 外不搶前景。
 DetectWutheringAndExit(&loginDetected := false) {
-    global WUTHERING_NO_WINDOW_TOLERANCE
+    global WUTHERING_NO_WINDOW_TOLERANCE, CURRENT_SERVER_TARGET
 
     WriteStep("鳴潮檢測", "入口：更新/登入畫面辨識")
 
@@ -4022,7 +4054,8 @@ DetectWutheringAndExit(&loginDetected := false) {
     positionCompleted := false
     accountLoginIo := 0
 
-    ; 登入頁仍保留啟動等待；已在主畫面則直接使用同一套穩定模板判定。
+    ; 排程登入看到完整的連接按鈕就立刻選服。載入初期的相似圖示不能蓋過下一幀的登入頁。
+    needsServer := CURRENT_SERVER_TARGET != ""
     nextReadyCheck := 0
     earlyExitDeadline := MonotonicTickMs() + 30000
 
@@ -4231,7 +4264,8 @@ DetectWutheringAndExit(&loginDetected := false) {
 
         ; 登入與更新證據優先。僅在未見登入介面時沿用本次影格判斷是否已在遊戲內；
         ; 命中只代表可走既有主畫面分支，仍須由呼叫端完成雙樣本驗證。
-        if !foundLoginBtn && !foundLoginUI && !foundUpdate && MonotonicTickMs() >= nextReadyCheck {
+        if !foundLoginBtn && !foundLoginUI && !foundUpdate && MonotonicTickMs() >= nextReadyCheck
+            && (!needsServer || MonotonicTickMs() >= earlyExitDeadline) {
             nextReadyCheck := MonotonicTickMs()+10000
             try {
                 probeFrame := loginFrame.width = 1280 && loginFrame.height = 720
@@ -4242,10 +4276,12 @@ DetectWutheringAndExit(&loginDetected := false) {
             }
         }
 
-        ; ✅ 優化：檢測到登入按鈕相關文字，且超過最小等待時間（30秒）才判定為登入畫面
-        if (foundLoginBtn && MonotonicTickMs() >= earlyExitDeadline) {
+        ; 提早進入選服流程僅接受唯一且完整的連接按鈕，這裡絕不直接點擊。
+        exactConnect := needsServer && !foundUpdate && foundLoginBtn
+            && IsObject(GL_ConnectCandidate(res,loginFrame.width,loginFrame.height))
+        if foundLoginBtn && !foundUpdate && (exactConnect || MonotonicTickMs() >= earlyExitDeadline) {
             loginDetected := true
-            WriteLog("✅ 檢測到登入畫面（已超過 30 秒啟動時間，找到登入按鈕關鍵字），無需更新，繼續正常流程")
+            WriteLog(exactConnect ? "已辨識唯一連接按鈕，立即核對排程區服" : "登入畫面啟動等待已結束，進入登入流程")
             MuteWutheringAudioAtStartup()
             TryMuteWutheringAudio("檢測到登入畫面後")
             ShowTip("✅ 檢測到登入畫面，無需更新", 1000)
@@ -4254,7 +4290,7 @@ DetectWutheringAndExit(&loginDetected := false) {
         }
 
         ; 如果只find到登入UI但沒找到按鈕，也要等待足夠時間再判定
-        if (foundLoginUI && MonotonicTickMs() >= earlyExitDeadline + 10000) {
+        if (!foundUpdate && foundLoginUI && MonotonicTickMs() >= earlyExitDeadline + 10000) {
             loginDetected := true
             WriteLog("⚠️ 檢測到登入UI（伺服器/賬號相關），判定為登入畫面，繼續")
             MuteWutheringAudioAtStartup()
@@ -6715,6 +6751,14 @@ MonitorRewardAndShutdown() {
 }
 
 RewardMonitorFinish(state) {
+    global CURRENT_SERVER_TARGET, SERVER_LOGIN_PROOF
+    ; 自動領獎只能記在實際交接的伺服器。不得把前一次、另一服或不同日循環的領獎算給當前目標。
+    if CURRENT_SERVER_TARGET != "" && (!IsObject(SERVER_LOGIN_PROOF)
+        || SERVER_LOGIN_PROOF.target != CURRENT_SERVER_TARGET
+        || InStr(state.key,SERVER_LOGIN_PROOF.cycle "|" SERVER_LOGIN_PROOF.target "|") != 1) {
+        WriteLog("收尾區服與本輪已驗證的交接不符，不標記完成或跳服","ERROR")
+        return "failed"
+    }
     global REMOTE_STOP_IN_PROGRESS, EXITING_FROM_TRAY, __RESTART_IN_PROGRESS, REMOTE_CONTROL_ACTIVE
     ; 關閉延遲結束後再次核對本服、時間及原因，避免誤用其他輪次的領獎紀錄。
     if state.pendingReason = "" || state.pendingAt = "" || !SaveRewardMonitorRuntimeState(state)
@@ -7471,6 +7515,34 @@ RecordVerifiedServerSwitch(target, observedText := "", source := "") {
         WriteLog("保存伺服器切換 OCR 驗證結果失敗：" e.Message, "ERROR")
         return false
     }
+}
+
+; 登入頁已核對目標且連接按鈕確實送出，才允許一般就緒或載入寬限的成功結果。
+; 同一伺服器的上次登入、重建的 HWND 或異地登入備援均不能替代這次確認。
+ScheduledLoginMatches(proof,phase) {
+    global CURRENT_SERVER_TARGET
+    if !IsObject(proof)
+        return CURRENT_SERVER_TARGET = ""
+    return (phase = "connected_ready" || phase = "loading_grace_ready")
+        && proof.target != "" && proof.target = CURRENT_SERVER_TARGET
+        && proof.cycle != "" && proof.cycle = GetCurrentServerCycleKey()
+        && proof.token != "" && proof.token = GM_LoginScheduleToken()
+        && proof.identity != "" && proof.identity = GMHost_GameIdentityKey(proof.hwnd)
+}
+
+RejectScheduledLogin(reason) {
+    global CURRENT_SERVER_TARGET, GM_CONTROLLER, isRestart, prevCode, CRASH_RESTART_MODE
+    ; 先交還給正常的停止／暫停流程。重建只用原本的受管路徑，不清空完成紀錄、不前進索引。
+    Sleep 0
+    if GMHost_StableIntent(GM_CONTROLLER) != "RUN"
+        return
+    detail := "目標=" CURRENT_SERVER_TARGET "，" reason "；未啟動 LRMCAI，不記本服完成"
+    if isRestart && prevCode = "SERVER_SWITCH_UNVERIFIED" {
+        WriteStep("區服仍未確認",detail "；已嘗試重建一次，請回到登入頁後再啟動","ERROR")
+        try TryStopScreenRecording("區服仍未確認")
+        ExitApp
+    }
+    RequestRestart(detail,"ERROR",CRASH_RESTART_MODE,"SERVER_SWITCH_UNVERIFIED","排程登入驗證")
 }
 
 IsServerSwitchTargetVerified(target, cycleKey := "") {
