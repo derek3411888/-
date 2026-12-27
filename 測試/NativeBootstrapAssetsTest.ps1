@@ -74,6 +74,10 @@ if (-not $findBundledMatch.Success -or -not $tryBootstrapMatch.Success -or -not 
     throw 'Cannot extract formal FFmpeg resolve/bootstrap functions for isolated testing'
 }
 $formalFfmpegSource = $findBundledMatch.Value + "`r`n" + $tryBootstrapMatch.Value + "`r`n" + $resolveFfmpegMatch.Value
+# 編碼器探測走和正式設定畫面相同的實作，只替換硬體呼叫，不執行真實 FFmpeg。
+$encoderMatch = [regex]::Match($mainText,'(?ms)^ResolvePreferredScreenRecordingEncoder\([^\r\n]*\) \{.*?^\}')
+if (-not $encoderMatch.Success) {throw '缺少編碼器探測函式'}
+$formalFfmpegSource += [Environment]::NewLine + $encoderMatch.Value
 $fixture = @'
 #Requires AutoHotkey v2.0+
 #SingleInstance Off
@@ -81,6 +85,7 @@ $fixture = @'
 #Warn All, StdOut
 EnvSet("PACK_APP_DIR", "__INSTALL__")
 #Include __MODULE__
+global SCREEN_RECORDING_ENABLED := false
 global SCREEN_RECORDING_FFMPEG_AUTO_DOWNLOAD := true
 global SCREEN_RECORDING_FFMPEG_DOWNLOAD_URL := "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
 global SCREEN_RECORDING_FFMPEG_EXE := "ffmpeg.exe"
@@ -88,6 +93,13 @@ global __SCREEN_RECORDING_FFMPEG_BOOTSTRAP_ATTEMPTED := false
 global BOOTSTRAP_TEST_ROOT := "__INSTALL__"
 global BOOTSTRAP_TEST_MODE := ""
 global BOOTSTRAP_TEST_DOWNLOAD_CALLS := 0
+global BOOTSTRAP_TEST_PROBES := 0
+RCSH_DetectLiveHardwareEncoder(path) {
+    global BOOTSTRAP_TEST_PROBES
+    BOOTSTRAP_TEST_PROBES++
+    return "h264_nvenc"
+}
+ScreenRecordingNormalizeEncoderName(name) => name
 
 ResolvePersistentToolsRoot() {
     global BOOTSTRAP_TEST_ROOT
@@ -157,6 +169,19 @@ AssertInvalidManagedFfmpegRejected(configuredValue, invalidPath, label) {
 }
 
 try {
+    ; 關閉錄影時，空路徑、舊的內建路徑或預設命令均不能啟動下載，
+    ; 同一程序之後啟用錄影時仍須能嘗試原本的下載與修復。
+    for disabledFfmpegInput in ["","ffmpeg.exe","__TARGET_PE__","tools\ffmpeg\bin\ffmpeg.exe"] {
+        if ResolveScreenRecordingFfmpegExePath(disabledFfmpegInput) != ""
+            throw Error("停用錄影時不應產生虛構的 FFmpeg 路徑")
+    }
+    if BOOTSTRAP_TEST_DOWNLOAD_CALLS || __SCREEN_RECORDING_FFMPEG_BOOTSTRAP_ATTEMPTED
+        throw Error("未啟用錄影卻嘗試下載 FFmpeg")
+    if ResolvePreferredScreenRecordingEncoder("__VALID_PE__") != "libx264" || BOOTSTRAP_TEST_PROBES
+        throw Error("停用時不應執行硬體探測")
+    SCREEN_RECORDING_ENABLED := true
+    if ResolvePreferredScreenRecordingEncoder("__VALID_PE__") != "h264_nvenc" || BOOTSTRAP_TEST_PROBES != 1
+        throw Error("啟用錄影後應恢復硬體編碼探測")
     actualHash := NativeBootstrap_FileSha256("__INSTALL__\abc.bin")
     if actualHash != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         throw Error("NativeBootstrap_FileSha256 mismatch: " actualHash)

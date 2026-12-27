@@ -157,8 +157,8 @@ global WUTHERING_STARTUP_WAIT_SEC := 45
 global WUTHERING_UPDATE_RECOVERY_WAIT_SEC := 300
 global WUTHERING_NO_WINDOW_TOLERANCE := 3
 global WUTHERING_NO_WINDOW_RESTART_SEC := 180
-global PAYLOAD_BUILD_VERSION := "5.50"
-global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.64"
+global PAYLOAD_BUILD_VERSION := "5.51"
+global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.65"
 global LAST_INPUT_ACTIVATION_FAILURE_CODE := ""
 global LAST_INPUT_ACTIVATION_FAILURE_DETAIL := ""
 global SERVER_SCHEDULE_ENABLED := false
@@ -774,10 +774,12 @@ DownloadFileWithProgress(url, outPath, title := "下載中") {
 }
 
 TryBootstrapBundledFfmpeg() {
-    global SCREEN_RECORDING_FFMPEG_AUTO_DOWNLOAD, SCREEN_RECORDING_FFMPEG_DOWNLOAD_URL
+    global SCREEN_RECORDING_ENABLED, SCREEN_RECORDING_FFMPEG_AUTO_DOWNLOAD, SCREEN_RECORDING_FFMPEG_DOWNLOAD_URL
     global __SCREEN_RECORDING_FFMPEG_BOOTSTRAP_ATTEMPTED
 
-    if !SCREEN_RECORDING_FFMPEG_AUTO_DOWNLOAD
+    ; 讀取設定、預覽參數及收尾也會解析路徑。停用錄影時不得下載或修復，
+    ; 也不能消耗本輪唯一一次下載機會，避免稍後開啟錄影時無法取得工具。
+    if !SCREEN_RECORDING_ENABLED || !SCREEN_RECORDING_FFMPEG_AUTO_DOWNLOAD
         return ""
 
     if __SCREEN_RECORDING_FFMPEG_BOOTSTRAP_ATTEMPTED
@@ -941,6 +943,11 @@ ParseScreenRecordingSimpleSettingsFromArgs(args) {
 }
 
 ResolvePreferredScreenRecordingEncoder(ffmpegExe := "") {
+    global SCREEN_RECORDING_ENABLED
+    ; 停用期間只產生預設參數，不執行 FFmpeg 探測硬體，也不遷移既有自訂參數。
+    ; 真正開始錄影前，StartFfmpegScreenRecording 仍會依當時設定檢查編碼器。
+    if !SCREEN_RECORDING_ENABLED
+        return "libx264"
     resolvedExe := ResolveScreenRecordingFfmpegExePath(ffmpegExe)
     if (resolvedExe = "" || !FileExist(resolvedExe))
         return "libx264"
@@ -1100,6 +1107,10 @@ IsCleanFinalScriptExit(exitReason) {
 OnRemoteControlStateChanged(state, command := "") {
     global REMOTE_STOP_IN_PROGRESS, __REMOTE_WAS_PAUSED, __WAITING_FOR_INTERACTIVE_DESKTOP
     global __RESTART_RECOVERY_WAITING, __RESTART_RECOVERY_RETRY_ID
+    global __REWARD_MONITOR_ACTIVE, __REWARD_MONITOR_COMPLETION_PENDING, RC_LRMC_RESUME_STATE
+    ; 每次暫停／停止清掉上次恢復結果，不把舊任務的成功回報帶入新命令。
+    if state = "PAUSE" || state = "STOP"
+        RC_LRMC_RESUME_STATE := ""
     generationNonce := (IsObject(command) && command.HasOwnProp("remoteNonce"))
         ? command.remoteNonce : 0
     if state = "RESTART_UPDATE"
@@ -1167,6 +1178,8 @@ OnRemoteControlStateChanged(state, command := "") {
                 WriteLog("遠端RUN：已解除等待期間的暫停；恢復探測仍不執行額外 UI 熱鍵", "INFO")
                 return
             }
+            if __REWARD_MONITOR_ACTIVE && !__REWARD_MONITOR_COMPLETION_PENDING
+                RC_LRMC_RESUME_STATE := "CHECKING"
             SetTimer(RemoteRunResumeHookTick.Bind(generationNonce), -80)
         }
     }
@@ -1319,6 +1332,7 @@ RemoteRunResumeHookTick(generationNonce := 0) {
 
         if !ProcessExist("LRMCAI.exe") {
             WriteLog("遠端RUN：LRMCAI 尚未啟動，略過登入/OCR/Ctrl+F1同步，交由原啟動流程接續", "INFO")
+            ReportRemoteMonitorResume(generationNonce, "已解除暫停，等待 LRMCAI 啟動", "WARN")
             return
         }
 
@@ -1326,6 +1340,7 @@ RemoteRunResumeHookTick(generationNonce := 0) {
         ; 不再進入登入模板/OCR等待或送 Ctrl+F1，以免把安全收尾平白延後一分鐘以上。
         if (__REWARD_MONITOR_ACTIVE && __REWARD_MONITOR_COMPLETION_PENDING) {
             WriteLog("遠端RUN：收尾完成條件已保存，略過登入/OCR/Ctrl+F1同步，直接交由收尾監測關閉", "INFO")
+            ReportRemoteMonitorResume(generationNonce, "條件已保存，繼續等待安全收尾")
             return
         }
 
@@ -1369,13 +1384,20 @@ RemoteRunResumeHookTick(generationNonce := 0) {
 
         if !hwnd {
             WriteLog("遠端RUN：找不到鳴潮視窗，略過主畫面模板檢測與 Ctrl+F1", "WARN")
+            ReportRemoteMonitorResume(generationNonce, "未找到遊戲視窗，未送出 Ctrl+F1", "WARN")
             return
         }
 
+        if !clickedLoginBackup && __REWARD_MONITOR_ACTIVE {
+            CloseMapOnRemoteResume(hwnd, generationNonce)
+            if !RemoteMonitorResumeCurrent(generationNonce)
+                return
+        }
         ready := clickedLoginBackup ? WaitGameReadyAfterConnect(hwnd,150,generationNonce).ok
             : WaitEscMenuOCR(hwnd, 90, generationNonce)
         if !ready {
             WriteLog("遠端RUN：未檢測到 icon_main.png，略過送出 Ctrl+F1", "WARN")
+            ReportRemoteMonitorResume(generationNonce, "未確認遊戲主畫面，未送出 Ctrl+F1", "WARN")
             return
         }
         if !IsRemoteHookGenerationCurrent("RUN", generationNonce, "遠端RUN Ctrl+F1前")
@@ -1383,16 +1405,56 @@ RemoteRunResumeHookTick(generationNonce := 0) {
 
         if !ProcessExist("LRMCAI.exe") {
             WriteLog("遠端RUN：LRMCAI 未執行，略過送出 Ctrl+F1", "WARN")
+            ReportRemoteMonitorResume(generationNonce, "LRMCAI 未執行，未送出 Ctrl+F1", "WARN")
             return
         }
 
-        TrySendRunCtrlF1ToLrmc("遠端RUN恢復", generationNonce)
+        ; 以送鍵前的日誌位置當基準，避免把暫停前的路線當作已恢復。
+        logPath := __REWARD_MONITOR_ACTIVE ? ResolveRewardLogPath() : ""
+        offset := logPath != "" ? GetLogFileLength(logPath) : -1
+        since := A_Now
+        if !TrySendRunCtrlF1ToLrmc("遠端RUN恢復", generationNonce) {
+            ReportRemoteMonitorResume(generationNonce, "未送出 Ctrl+F1，請確認 LRMCAI 狀態", "WARN")
+            return
+        }
+        if !RemoteMonitorResumeCurrent(generationNonce)
+            return
+        ReportRemoteMonitorResume(generationNonce, "已送出 Ctrl+F1，等待 LRMCAI 回報任務", "INFO", "SENT")
+        if WaitRemoteResumeActivity(logPath, offset, since, generationNonce)
+            ReportRemoteMonitorResume(generationNonce, "已恢復監測，LRMCAI 日誌已確認任務執行", "INFO", "ACTIVE")
+        else
+            ReportRemoteMonitorResume(generationNonce, "已送出 Ctrl+F1，但未取得新的任務紀錄", "WARN", "UNCONFIRMED")
+    } catch as err {
+        WriteLog("遠端恢復檢查中斷：" err.Message, "WARN")
+        ReportRemoteMonitorResume(generationNonce, "恢復時遇到錯誤，請檢查 LRMCAI 狀態", "WARN", "UNCONFIRMED")
     } finally {
         if (__REMOTE_RESUME_HOOK_NONCE = generationNonce) {
             __REMOTE_RESUME_SYNC_BUSY := false
             __REMOTE_RESUME_HOOK_NONCE := -1
         }
     }
+}
+
+RemoteMonitorResumeCurrent(generationNonce) {
+    global __REWARD_MONITOR_ACTIVE, REMOTE_STOP_IN_PROGRESS, EXITING_FROM_TRAY, __RESTART_IN_PROGRESS
+    global REMOTE_SERVER_SWITCH_PENDING, REMOTE_UPDATE_RESTART_NONCE
+    return __REWARD_MONITOR_ACTIVE && !REMOTE_STOP_IN_PROGRESS && !EXITING_FROM_TRAY && !__RESTART_IN_PROGRESS
+        && !REMOTE_SERVER_SWITCH_PENDING && !REMOTE_UPDATE_RESTART_NONCE && !RC_IsPaused()
+        && IsRemoteHookGenerationCurrent("RUN", generationNonce)
+}
+
+; 主畫面驗證會暫時改寫 currentStep，結束時把步驟和 LRMCAI 實際進度一併送出。
+ReportRemoteMonitorResume(generationNonce, detail, level := "INFO", progress := "") {
+    global RC_LRMC_RESUME_STATE
+    previousCritical := Critical("On")
+    try {
+        if !RemoteMonitorResumeCurrent(generationNonce)
+            return
+        RC_LRMC_RESUME_STATE := level = "WARN" && progress = "" ? "FAILED" : progress
+        ; 只把狀態更新放在不可中斷區段，網路請求在釋放後使用最新狀態。
+        WriteStep("收尾監測", detail, level, false)
+    } finally Critical(previousCritical)
+    SyncRemoteControlRuntimeState()
 }
 
 TrySendRunCtrlF1ToLrmc(reason := "", generationNonce := 0) {
@@ -1410,6 +1472,130 @@ TrySendRunCtrlF1ToLrmc(reason := "", generationNonce := 0) {
     }
 
     WriteLog("遠端RUN：送出 Ctrl+F1 到 LRMCAI 失敗", "WARN")
+    return false
+}
+
+
+; 正規化為 1280×720 後，只看左上角穩定的「探索度」。切換地區、探索進度改變、
+; 數字與百分號被切成不同文字框時都不影響判定。遇到彈窗或登入畫面則不送鍵。
+RemoteMapVisible(blocks) {
+    if !(blocks is Array)
+        return false
+    found := false
+    for block in blocks {
+        text := RegExReplace(block.text,"\s+","")
+        if RegExMatch(text,"^(?:[確确][认認定]|取消|登[入录錄]|[点點][擊击][连連]接|退出[游遊][戲戏])$")
+            return false
+        if !InStr(text,"探索度") || !block.HasOwnProp("boxPoint") || !block.boxPoint.Length
+            continue
+        pt := block.boxPoint[1]
+        if pt.x >= 30 && pt.x <= 175 && pt.y >= 42 && pt.y <= 108
+            found := true
+    }
+    return found
+}
+
+ReadRemoteResumeMap(hwnd) {
+    global GM_CONTROLLER
+    frame := CaptureVerifiedGameClient(hwnd)
+    if !IsObject(frame)
+        return false
+    normalized := frame.width = 1280 && frame.height = 720 ? frame
+        : ImagePutBuffer({Buffer:frame,scale:[1280,720]})
+    ; 與快照一樣只在記憶體處理已驗證的遊戲客戶區，排除底部識別碼。不寫圖、不上傳文字。
+    safe := GamePreviewCrop(normalized)
+    png := ImagePutEncodedBuffer({Buffer:safe},"png")
+    if !IsObject(GM_CONTROLLER.ocrEngine)
+        GM_CONTROLLER.ocrEngine := RapidOcr()
+    return RemoteMapVisible(GM_CONTROLLER.ocrEngine.ocr_from_binary(png,png.Size,0,true))
+}
+
+; F9 會停下 LRMCAI，但可能把遊戲留在傳送地圖。只處理已進入收尾監測的 RUN，
+; 每次按鍵前重新確認命令、視窗與地圖；若傳送詳情頁先收起，最多再檢查一次。
+CloseMapOnRemoteResume(hwnd, generationNonce) {
+    global GM_CONTROLLER
+    try {
+        if !RemoteMonitorResumeCurrent(generationNonce) || !IsObject(GM_CONTROLLER)
+            || GM_CONTROLLER.state.phase != "READY" || GMHost_GetManagedGameHwnd() != hwnd
+            || !IsUsableWutheringInputWindow(hwnd) || !GetInteractiveDesktopState().ok
+            return
+        identity := GMHost_GameIdentityKey(hwnd)
+        if !identity
+            return
+        pid := WinGetPID("ahk_id " hwnd)
+        Loop 2 {
+            if !RemoteMonitorResumeCurrent(generationNonce) || GMHost_GameIdentityKey(hwnd) != identity
+                return
+            if !ReadRemoteResumeMap(hwnd) || !RemoteMonitorResumeCurrent(generationNonce)
+                return
+            if GetForegroundRelationToTarget(hwnd) != "exact" {
+                if !PrepareVerifiedWindowForInput(hwnd,pid,"遠端恢復退出地圖")
+                    return
+            }
+            GameReadyInterval(150,generationNonce)
+            if !RemoteMonitorResumeCurrent(generationNonce) || GMHost_GameIdentityKey(hwnd) != identity
+                || GetForegroundRelationToTarget(hwnd) != "exact" || !ReadRemoteResumeMap(hwnd)
+                return
+            mutex := 0
+            if !AcquireRemoteHookGenerationGuard("RUN",generationNonce,&mutex,"遠端恢復退出地圖")
+                return
+            previousCritical := Critical("On")
+            try {
+                if !RemoteMonitorResumeCurrent(generationNonce) || GMHost_GameIdentityKey(hwnd) != identity
+                    || !GetInteractiveDesktopState().ok || !IsUsableWutheringInputWindow(hwnd)
+                    || GetKeyState("Esc","P") || GetForegroundRelationToTarget(hwnd) != "exact"
+                    return
+                SendEvent("{Esc}")
+            } finally {
+                Critical(previousCritical)
+                ReleaseRemoteHookGenerationGuard(&mutex)
+            }
+            WriteLog("遠端恢復：連續兩次辨識到遊戲地圖，已送出 Esc，等待重新驗證主畫面")
+            GameReadyInterval(950,generationNonce)
+        }
+    } catch as err {
+        ; 未辨識到地圖或擷取失敗時，仍交給原有主畫面連續兩次驗證，不能直接送出 Ctrl+F1。
+        WriteLog("遠端恢復：略過地圖處理，保留主畫面驗證：" err.Message,"WARN")
+    }
+}
+
+; Ctrl+F1 送達不一定開始跑圖。只讀送鍵前取得的檔尾之後、時間相符的活動，
+; 不沿用舊行、不更改領獎監測游標，也不把「任務包清單」或結束訊息視為成功。
+RemoteResumeHasActivity(text, since) {
+    for line in StrSplit(text,"`n","`r") {
+        if RegExMatch(line," - LRMCAI - INFO - (?:[执執]行[:：].+任[务務]|按下M\s+打[開开]地[图圖]|正在[规規][划劃]路[径徑]|加[载載]路[线線]地[图圖]中|在[连連]招中)")
+            && ExtractLogTimestampToA_NowFormat(line) >= since
+            return true
+    }
+    return false
+}
+
+WaitRemoteResumeActivity(logPath, offset, since, generationNonce) {
+    if logPath = "" || offset < 0
+        return false
+    deadline := MonotonicTickMs()+10000
+    while MonotonicTickMs() < deadline && RemoteMonitorResumeCurrent(generationNonce) {
+        try {
+            stream := FileOpen(logPath,"r")
+            try {
+                bytes := stream.Length-offset
+                if bytes < 0
+                    return false
+                if bytes > 0 {
+                    ; 直讀有限的新增位元組，同時支援 UTF-8 與 LRMCAI 在本機使用的 CP936。
+                    buf := Buffer(Min(bytes,131072))
+                    stream.Pos := offset
+                    size := stream.RawRead(buf,buf.Size)
+                    if size && (RemoteResumeHasActivity(StrGet(buf,size,"UTF-8"),since)
+                        || RemoteResumeHasActivity(StrGet(buf,size,"CP936"),since))
+                        return true
+                }
+            } finally stream.Close()
+        } catch {
+            ; 日誌正在輪替或暫被占用時只重讀，絕不因未確認而重送切換型熱鍵。
+        }
+        GameReadyInterval(350,generationNonce)
+    }
     return false
 }
 

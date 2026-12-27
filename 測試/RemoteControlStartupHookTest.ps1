@@ -7,6 +7,13 @@ try {
     $actual=[regex]::Match($source,'(?ms)^RemotePauseHookTick\(.*?(?=^TrySendRunCtrlF1ToLrmc\()').Value
     if(-not $actual){throw 'Missing remote UI hooks'}
     $actual=$actual.Replace('WaitGameReadyAfterConnect(','HookConnectBackup(').Replace('WaitEscMenuOCR(','HookReady(').Replace('FileExist(','HookFileExist(')
+    # 使用正式地圖判定、送鍵前複核及任務日誌判讀。只替代取得視窗、時鐘與送鍵的邊界。
+    $resumeParts=foreach($name in @('RemoteMapVisible','CloseMapOnRemoteResume','RemoteResumeHasActivity','WaitRemoteResumeActivity','ExtractLogTimestampToA_NowFormat')){
+        $block=[regex]::Match($source,'(?ms)^'+$name+'\([^\r\n]*\) \{.*?^\}').Value
+        if(!$block){throw "缺少恢復函式 $name"}
+        $block.Replace('WinGetPID(','HookWinGetPID(').Replace('SendEvent(','HookSendEsc(').Replace('GetKeyState(','HookGetKeyState(').Replace('GameReadyInterval(','HookMapWait(')
+    }
+    $resumeCode=$resumeParts -join [Environment]::NewLine
     # 擷取實際等待程式；畫面、命令及時鐘均由記憶體替身提供，不碰遊戲。
     $waitCode=[regex]::Match($source,'(?ms)^GameReadyGenerationValid\(.*?^WaitEscMenuOCR\(.*?^\}').Value
     $waitCode=$waitCode.Replace('FileExist(','HookFileExist(').Replace('WinExist(','HookWinExist(')
@@ -21,9 +28,10 @@ global RC_COMMAND_APPLY_IN_PROGRESS := false, __WAITING_FOR_INTERACTIVE_DESKTOP 
 global __REMOTE_PAUSE_HOTKEY_BUSY := false, __REMOTE_PAUSE_HOOK_NONCE := -1
 global __REMOTE_RESUME_SYNC_BUSY := false, __REMOTE_RESUME_HOOK_NONCE := -1
 global __REWARD_MONITOR_ACTIVE := false, __REWARD_MONITOR_COMPLETION_PENDING := false
-global HOOK_FIXTURE := {aux:0,ui:0,current:true,f9:0,readiness:0,resume:0,ready:false}, TIMERS := [], LRMC_PRESENT := false
+global HOOK_FIXTURE := {aux:0,ui:0,current:true,f9:0,readiness:0,resume:0,ready:false,sendOk:true,replaceOnSend:false,published:""}, TIMERS := [], LRMC_PRESENT := false
 global GM_GAME_MAINTENANCE_HIT := false, fakeTime := 0, captures := 0, cancelMode := "", localWaits := 0
-global confirmCalls := 0, graceEntered := false, GM_CONTROLLER := {}
+global confirmCalls := 0, graceEntered := false, GM_CONTROLLER := {state:{phase:"READY"}}
+global RC_LRMC_RESUME_STATE := "", mapReads := 0, escCount := 0, mapMode := "", progressSeen := false
 global TOOLTIP_UNTIL_TICK := 0
 global REMOTE_STOP_IN_PROGRESS := false, EXITING_FROM_TRAY := false, __RESTART_IN_PROGRESS := false
 global REMOTE_SERVER_SWITCH_PENDING := false, REMOTE_UPDATE_RESTART_NONCE := 0, pauseAt := -1
@@ -55,10 +63,63 @@ TestHooks() {
     RemoteRunResumeHookTick(122)
     GMTest_Assert(HOOK_FIXTURE.readiness = 2,"each resume must independently verify readiness")
     GMTest_Assert(HOOK_FIXTURE.resume = 1,"ready game resumes LRMCAI exactly once")
+    ; 模擬收尾期間的真實路徑。確認主畫面會先變更步驟，恢復後就應主動發布，
+    ; 不能等暖機結束才刷新，也不能把已送快捷鍵寫成實際遊戲任務完成。
+    global __REWARD_MONITOR_ACTIVE, __REWARD_MONITOR_COMPLETION_PENDING, REMOTE_STOP_IN_PROGRESS
+    GMTest_Assert(HOOK_FIXTURE.status = "主畫面模板驗證","未進入監測時不得捏造收尾步驟")
+    __REWARD_MONITOR_ACTIVE := true
+    global mapMode, mapReads, escCount, progressSeen, RC_LRMC_RESUME_STATE
+    pct := {text:"探索度",boxPoint:[{x:65,y:60}]}
+    GMTest_Assert(RemoteMapVisible([pct]),"只有探索度三字，沒有地區名和數字仍可辨識")
+    for label in ["探索度0%","探 索 度 38.5％","探索度100%"]
+        GMTest_Assert(RemoteMapVisible([{text:label,boxPoint:[{x:66,y:62}]}]),"不能依賴特定進度或百分比")
+    GMTest_Assert(!RemoteMapVisible([pct,{text:"取消"}]),"對話框不可送 Esc")
+    GMTest_Assert(!RemoteMapVisible([{text:"探索度",boxPoint:[{x:66,y:400}]}]),"位置不符不可送 Esc")
+    GMTest_Assert(!RemoteMapVisible([{text:"任意地名",boxPoint:[{x:64,y:42}]}]),"只有地名不可判定地圖")
+    for scenario in ["notMap","changed","inactive","replaced","cancelled","neverLeaves","normal"] {
+        mapMode := scenario, mapReads := 0, escCount := 0, HOOK_FIXTURE.current := true
+        CloseMapOnRemoteResume(12,120)
+        GMTest_Assert(escCount = (scenario = "normal" ? 1 : scenario = "neverLeaves" ? 2 : 0),"不安全或重複退出地圖：" scenario)
+    }
+    mapMode := "normal", mapReads := 0, escCount := 0
+    RemoteRunResumeHookTick(124)
+    GMTest_Assert(escCount = 1 && progressSeen && RC_LRMC_RESUME_STATE = "ACTIVE","須先關地圖，再送按鍵並且有新任務日誌")
+
+    GMTest_Assert(HOOK_FIXTURE.published = "收尾監測" && InStr(HOOK_FIXTURE.detail,"已確認任務")
+        && HOOK_FIXTURE.level = "INFO","恢復後必須立即回報收尾監測")
+    HOOK_FIXTURE.noActivity := true
+    RemoteRunResumeHookTick(1241)
+    GMTest_Assert(RC_LRMC_RESUME_STATE = "UNCONFIRMED" && HOOK_FIXTURE.level = "WARN","缺少新的任務紀錄不得聲稱已恢復")
+    HOOK_FIXTURE.noActivity := false
+    GMTest_Assert(!RemoteResumeHasActivity("2026-12-27 20:00:01,120 - LRMCAI - INFO - 执行:路线任务","20261227200002"),"舊時間戳不能當新活動")
+    GMTest_Assert(!RemoteResumeHasActivity("2026-12-27 20:00:03,120 - LRMCAI - INFO - 任务包:路线","20261227200002"),"任務包清單不是活動")
+    GMTest_Assert(RemoteResumeHasActivity("2026-12-27 20:00:03,120 - LRMCAI - INFO - 在连招中....","20261227200002"),"新連招應可確認活動")
+    HOOK_FIXTURE.sendOk := false
+    RemoteRunResumeHookTick(125)
+    GMTest_Assert(HOOK_FIXTURE.published = "收尾監測" && HOOK_FIXTURE.level = "WARN"
+        && InStr(HOOK_FIXTURE.detail,"未送出"),"快捷鍵失敗不可顯示成功")
+    HOOK_FIXTURE.sendOk := true, HOOK_FIXTURE.replaceOnSend := true
+    RemoteRunResumeHookTick(126)
+    GMTest_Assert(HOOK_FIXTURE.published = "較新命令","過時的恢復不可蓋掉較新的狀態")
+    HOOK_FIXTURE.current := true, HOOK_FIXTURE.replaceOnSend := false
+    REMOTE_STOP_IN_PROGRESS := true, HOOK_FIXTURE.published := "停止"
+    ReportRemoteMonitorResume(126,"過期的恢復")
+    GMTest_Assert(HOOK_FIXTURE.published = "停止","不能蓋掉停止中的步驟")
+    REMOTE_STOP_IN_PROGRESS := false
+    __REWARD_MONITOR_COMPLETION_PENDING := true, previousSends := HOOK_FIXTURE.resume
+    RemoteRunResumeHookTick(127)
+    GMTest_Assert(HOOK_FIXTURE.published = "收尾監測" && InStr(HOOK_FIXTURE.detail,"條件已保存")
+        && HOOK_FIXTURE.resume = previousSends,"待收尾不應重跑任務")
+    __REWARD_MONITOR_COMPLETION_PENDING := false
+    HOOK_FIXTURE.ready := false
+    RemoteRunResumeHookTick(128)
+    GMTest_Assert(HOOK_FIXTURE.published = "收尾監測" && HOOK_FIXTURE.level = "WARN"
+        && HOOK_FIXTURE.resume = previousSends,"未就緒僅可回報警告，不能送鍵")
+    __REWARD_MONITOR_ACTIVE := false
     ; 登入備援命中時須傳遞同一命令世代，且未就緒不送快捷鍵。
     HOOK_FIXTURE.backup := true, HOOK_FIXTURE.ready := false
     RemoteRunResumeHookTick(123)
-    GMTest_Assert(HOOK_FIXTURE.nonce = 123 && HOOK_FIXTURE.resume = 1,"異地備援須等待同世代連接就緒")
+    GMTest_Assert(HOOK_FIXTURE.nonce = 123 && HOOK_FIXTURE.resume = previousSends,"異地備援須等待同世代連接就緒")
     global fakeTime,captures,cancelMode,localWaits,confirmCalls,graceEntered,TOOLTIP_UNTIL_TICK
     ; 實際啟動失敗分支須封口並明示處理方式；禁止落入正常啟動。
     HOOK_FIXTURE.closed := 0, HOOK_FIXTURE.tip := ""
@@ -130,6 +191,8 @@ ResumeAuxManagedScriptsAfterRemoteRun() => HOOK_FIXTURE.aux++
 ProcessExist(args*) => LRMC_PRESENT
 SetTimer(callback,period) => TIMERS.Push(callback)
 WriteLog(message,args*) {
+    if InStr(message,"遠端恢復檢查中斷") || InStr(message,"略過地圖處理")
+        throw Error(message)
     global graceEntered
     if InStr(message,"追加載入寬限")
         graceEntered := true
@@ -156,13 +219,53 @@ HookConnectBackup(hwnd,grace,nonce) {
 }
 HookReady(args*) {
     HOOK_FIXTURE.ui++, HOOK_FIXTURE.readiness++
+    WriteStep("主畫面模板驗證", "測試樣本")
     return HOOK_FIXTURE.ready
+}
+ReadRemoteResumeMap(hwnd) {
+    global mapReads
+    mapReads++
+    if mapMode = "cancelled" && mapReads = 2
+        HOOK_FIXTURE.current := false
+    if mapMode = "changed" && mapReads = 2
+        return false
+    if mapMode = "notMap" || (mapMode = "normal" && mapReads > 2)
+        return false
+    ; 兩次觀察的數值可不同，判定只取共同的「探索度」。
+    return RemoteMapVisible([{text:mapReads=1 ? "探索度" : "探索度85%",boxPoint:[{x:64,y:60}]}])
+}
+HookMapWait(ms,nonce) {
+    global fakeTime
+    fakeTime += ms
+}
+HookWinGetPID(*) => 333
+GMHost_GetManagedGameHwnd() => 12
+GMHost_GameIdentityKey(hwnd) => mapMode = "replaced" && mapReads >= 2 ? "different" : "same"
+GetInteractiveDesktopState() => {ok:true}
+IsUsableWutheringInputWindow(hwnd) => true
+GetForegroundRelationToTarget(hwnd) => mapMode = "inactive" ? "other" : "exact"
+PrepareVerifiedWindowForInput(*) => false
+HookGetKeyState(*) => false
+HookSendEsc(key) {
+    global escCount
+    GMTest_Assert(key = "{Esc}","應僅退出地圖")
+    escCount++
+}
+ResolveRewardLogPath() => A_ScriptDir "\resume-fixture.log"
+GetLogFileLength(path) {
+    try return FileGetSize(path)
+    catch
+        return 0
 }
 TrySendRunCtrlF1ToLrmc(args*) {
     HOOK_FIXTURE.ui++
     GMTest_Assert(HOOK_FIXTURE.ready && HOOK_FIXTURE.readiness > 0,"Ctrl+F1 follows successful readiness verification")
     HOOK_FIXTURE.resume++
-    return true
+    if HOOK_FIXTURE.sendOk && __REWARD_MONITOR_ACTIVE && !(HOOK_FIXTURE.HasOwnProp("noActivity") && HOOK_FIXTURE.noActivity)
+        FileAppend(FormatTime(,"yyyy-MM-dd HH:mm:ss") ",150 - LRMCAI - INFO - 执行:路线任务``n",ResolveRewardLogPath(),"CP936")
+    if HOOK_FIXTURE.replaceOnSend
+        HOOK_FIXTURE.current := false, HOOK_FIXTURE.published := "較新命令"
+    return HOOK_FIXTURE.sendOk
 }
 ; 使用虛擬時間：PAUSE 時凍結本機時鐘，遠端檢查仍必須及時返回。
 PauseAwareTickMs() => cancelMode = "pause" ? 0 : fakeTime
@@ -190,7 +293,17 @@ GM_LoginScheduleToken() => "1|" GMHost_ScheduleKey(GM_CONTROLLER)
 GMHost_ScheduleKey(c) => cancelMode = "switch" && confirmCalls ? "換服" : "原服"
 ; 先前的背景 OCR 可能取不到畫面。既有區服證據應足以進入前景請求階段。
 IsLoginScreenByOcr(args*) => !InStr(",pause,stop,new_run,second_sample,","," cancelMode ",") && InStr(cancelMode,"focus_") != 1
-WriteStep(args*) => 0
+WriteStep(step,detail := "",level := "INFO",reportRuntime := true) {
+    HOOK_FIXTURE.status := step, HOOK_FIXTURE.detail := detail, HOOK_FIXTURE.level := level
+    if reportRuntime
+        SyncRemoteControlRuntimeState()
+}
+SyncRemoteControlRuntimeState() {
+    global progressSeen
+    if RC_LRMC_RESUME_STATE = "SENT"
+        progressSeen := true
+    HOOK_FIXTURE.published := HOOK_FIXTURE.status
+}
 ; 正式模板查找每次結束會顯示 STEP 提示，模擬它正好落在遊戲客戶區。
 WriteStepResult(args*) {
     global TOOLTIP_UNTIL_TICK
@@ -264,6 +377,7 @@ ImagePutBuffer(args*) {
 IsValidImagePutSearchHit(args*) => (InStr(cancelMode,"focus_") = 1 && confirmCalls = 1) || cancelMode = "local" || cancelMode = "second_sample" || (cancelMode = "resume" && confirmCalls = 2)
 $waitCode
 $connectCode
+$resumeCode
 $actual
 "@
     [IO.File]::WriteAllText($testPath,$harness,[Text.UTF8Encoding]::new($true))
@@ -276,7 +390,8 @@ $actual
     $mutations=@(
         @{Name='missing-f9';From='if SendHotkeyToLrmc("{F9}", "遠端PAUSE", "PAUSE", generationNonce)';To='if true';Expected='active LRMCAI pause sends exactly one F9'},
         @{Name='missing-readiness';From='if !ready {';To='if false {';Expected='Ctrl+F1 follows successful readiness verification'},
-        @{Name='missing-resume';From='TrySendRunCtrlF1ToLrmc("遠端RUN恢復", generationNonce)';To='WriteLog("test mutation: omitted resume")';Expected='ready game resumes LRMCAI exactly once'}
+        @{Name='missing-resume';From='TrySendRunCtrlF1ToLrmc("遠端RUN恢復", generationNonce)';To='true';Expected='ready game resumes LRMCAI exactly once'},
+        @{Name='missing-step-sync';From='    SyncRemoteControlRuntimeState()';To='    WriteLog("省略遠端同步")';Expected='須先關地圖，再送按鍵並且有新任務日誌'}
     )
     foreach($mutation in $mutations) {
         Assert-GMTrue ($actual.Contains($mutation.From)) "Mutation target missing: $($mutation.Name)"

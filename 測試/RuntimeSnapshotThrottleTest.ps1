@@ -14,6 +14,8 @@ try {
     $fixture=@'
 #Requires AutoHotkey v2.0
 #SingleInstance Off
+#Warn All, StdOut
+#NoTrayIcon
 global __RUNTIME_DIAGNOSTICS_ACTIVE := true, __RUNTIME_SNAPSHOT_BUSY := false
 global __RUNTIME_LAST_ERROR_SNAPSHOT_TICK := 0, __RUNTIME_ERROR_SNAPSHOT_PENDING := false
 global __RUNTIME_PENDING_REASON := "", __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK := 0
@@ -35,9 +37,13 @@ ImagePutFile(spec,path,quality) {
     ; No screenshot or UI access: model only the successful file-write boundary.
     FileAppend("fixture",path)
 }
-ImagePutBase64(*) => ""
-RC_PublishRuntimeSnapshot(*) => 0
-RC_UnixMs() => 0
+; 使用正式版的遊戲快照邊界，不啟動錄影、OCR 或任何網路連線。
+global RCSH_TRANSPORT := "firestore", previewCalls := 0
+PublishVerifiedGamePreview() {
+    global previewCalls, __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK
+    previewCalls++
+    __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK := MonotonicTickMs()
+}
 PruneRuntimeDiagnosticScreenshots(*) => 0
 WriteLog(*) => 0
 Assert(value,message) {
@@ -66,9 +72,16 @@ try {
     __RUNTIME_DIAGNOSTICS_ACTIVE := false
     Assert(!ScheduleRuntimeErrorSnapshot("disabled"),"disabled capture must not schedule another")
     Assert(timerCalls=2,"only initial error and bounded retry should schedule")
+    Assert(previewCalls=0,"未啟用遠端控制時不可送出圖片")
+    __RUNTIME_DIAGNOSTICS_ACTIVE := true, REMOTE_CONTROL_ACTIVE := true
+    Assert(CaptureRuntimeSnapshot() && previewCalls=1,"未開錄影仍應產生遊戲快照")
+    nowMs += 59999
+    Assert(CaptureRuntimeSnapshot() && previewCalls=1,"每分鐘內不得重送快照")
+    nowMs += 1
+    Assert(CaptureRuntimeSnapshot() && previewCalls=2,"達到間隔應可發布新快照")
     FileAppend("PASS runtime-snapshot failure cooldown and recovery`n","*")
-} catch as e {
-    FileAppend(e.Message "`n","**")
+} catch as testError {
+    FileAppend(testError.Message "`n","**")
     ExitApp(1)
 }
 ExitApp(0)
@@ -77,7 +90,9 @@ __FUNCTIONS__
     $fixture=$fixture.Replace('__RUN_ROOT__',$context.RunRoot).Replace('__FUNCTIONS__',($functions -join "`n"))
     $testPath=Join-Path $context.RunRoot 'snapshot-throttle.ahk'
     [IO.File]::WriteAllText($testPath,$fixture,[Text.UTF8Encoding]::new($false))
-    $result=Invoke-GMTestProcess -ScriptPath $testPath -Context $context
+    $result=Invoke-GMTestProcess -ScriptPath $testPath -Context $context -TimeoutSeconds 10
     if($result.Stdout){Write-Output $result.Stdout.TrimEnd()}
-    if($result.ExitCode -ne 0){throw $result.Stderr}
+    if($result.ExitCode -ne 0 -or $result.Stdout -match '==> Warning:' -or $result.Stdout -notmatch 'PASS runtime-snapshot'){
+        throw ("快照節流測試執行失敗：" + $result.Stdout + $result.Stderr)
+    }
 } finally { Complete-ProjectDevelopmentPaths -Context $context }

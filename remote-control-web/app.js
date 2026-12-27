@@ -1,6 +1,6 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-app.js";
 import { attachMaintenanceUI, maintenanceViewModel } from "./game-maintenance-view.js?v=maintenance-preview-v3";
-import { companyView, assertCompanyReady, companyRequestUpdate, companyRequestStatus, directOptions } from "./company-bridge-client.js?v=3";
+import { companyView, assertCompanyReady, companyRequestUpdate, companyRequestStatus, directOptions } from "./company-bridge-client.js?v=4";
 import {
   collection,
   doc,
@@ -31,7 +31,7 @@ const COMMAND_HISTORY_LIMIT = 30;
 const SETTINGS_SCHEMA_VERSION = 1;
 const SUPPORTED_SERVERS = ["America", "Europe", "Asia", "HMT(HK,MO,TW)", "SEA"];
 const MAX_REMOTE_SERVERS = SUPPORTED_SERVERS.length;
-const WEB_BUILD = "pages-20261227-1";
+const WEB_BUILD = "pages-20261227-2";
 
 const app = initializeApp(FIREBASE_CONFIG);
 const db = getFirestore(app);
@@ -743,6 +743,21 @@ function startSelectedMediaSubscription(force = false) {
   );
 }
 
+// 只有本輪 RUN 的裝置回報可以代表 LRMCAI 進度。ACK 只確認命令已收件，
+// 不得拿來判定遊戲就緒或任務已重啟。舊版沒有進度欄位時維持原本顯示。
+function resumeProgress(data) {
+  if (data?.directControlVersion !== 2 || data.status !== "RUN" || data.desiredState !== "RUN" ||
+      !data.directSession || data.directSession !== data.directCommandSession) return null;
+  switch (data.lrmcResumeState) {
+    case "CHECKING": return { label: "正在恢復", kind: "waiting", detail: "已收到開始命令，正在確認遊戲主畫面。" };
+    case "SENT": return { label: "等待任務啟動", kind: "waiting", detail: "已送出 Ctrl+F1，正在確認 LRMCAI 是否開始執行。" };
+    case "ACTIVE": return { label: "LRMCAI 已恢復", kind: "acked", detail: "已在送鍵後的日誌確認任務活動。" };
+    case "FAILED": return { label: "未恢復執行", kind: "rejected", detail: "未送出啟動快捷鍵。請確認遊戲與 LRMCAI 畫面，暫停後再按開始。" };
+    case "UNCONFIRMED": return { label: "尚未確認恢復", kind: "rejected", detail: "未確認新的任務活動，請先檢查 LRMCAI 狀態，避免重複啟動。" };
+    default: return null;
+  }
+}
+
 function renderFlowServerStatus() {
   const data = selectedClientData();
   const verified = document.getElementById("verifiedServer");
@@ -775,11 +790,16 @@ function renderFlowServerStatus() {
     schedule.currentName && progress.completed.has(schedule.currentName),
   );
 
+  const resume = resumeProgress(data);
   currentFlowBadge.className = "flow-server-badge";
   if (!online) {
     flowServerCard.dataset.state = "offline";
     currentFlowBadge.classList.add("offline");
     currentFlowBadge.textContent = "離線";
+  } else if (resume && resume.kind !== "acked") {
+    flowServerCard.dataset.state = "active";
+    currentFlowBadge.classList.add(resume.kind === "waiting" ? "active" : "offline");
+    currentFlowBadge.textContent = resume.label;
   } else if (progress.allCompleted && schedule.currentName) {
     flowServerCard.dataset.state = "complete";
     currentFlowBadge.classList.add("complete");
@@ -1090,7 +1110,10 @@ function renderDeviceSummary() {
   const status = normalizeStatus(readField(data, "status", "UNKNOWN"));
   const server = String(readField(data, "currentServerLabel", readField(data, "currentServer", "")) || "");
   const step = String(readField(data, "currentStep", "") || "");
-  selectedDeviceSummary.textContent = `${displayName}｜${online === "離線" ? online : status === "PAUSE" ? "已暫停" : "執行中"}${server ? `｜${server}` : ""}${step ? `｜${step}` : ""}`;
+  const resume = resumeProgress(data);
+  const statusText = online === "離線" ? online : status === "PAUSE" ? "已暫停"
+    : resume && resume.kind !== "acked" ? resume.label : "執行中";
+  selectedDeviceSummary.textContent = `${displayName}｜${statusText}${server ? `｜${server}` : ""}${step ? `｜${step}` : ""}`;
 }
 
 function refreshMeta() {
@@ -1476,6 +1499,11 @@ function renderCommandStatus() {
   }
 
   if (latest.status === "ACKED") {
+    const resume = resumeProgress(data);
+    if (resume && latest.requestedState === "RUN" && latest.commandNonce === data.lastAckNonce) {
+      setCommandStatus(resume.kind, resume.label, resume.detail);
+      return;
+    }
     const restartScheduled = latest.requestedState === "RESTART_UPDATE" && latest.ackResult === "ACCEPTED";
     // 重啟受理和新程序心跳分開顯示，不把程序上線當成已進遊戲。
     if (restartScheduled && data.directControlVersion === 2 && data.directCommandSession

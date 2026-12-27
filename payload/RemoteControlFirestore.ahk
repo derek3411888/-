@@ -36,6 +36,8 @@ global RC_COMMAND_APPLY_IN_PROGRESS := false
 global RC_ACTIVE_STOP_ACK := ""
 global RC_ACTIVE_STOP_SIDE_EFFECTS_COMPLETE := false
 global RC_PERSISTED_DESIRED_STATE := ""
+; 命令 ACK 只表示主腳本收件。恢復遊戲、送鍵及任務進度另行回報，不上傳 LRMCAI 原始日誌。
+global RC_LRMC_RESUME_STATE := ""
 
 RC_Init(cfgPath, onStateChangedCallback := "", onSettingsChangedCallback := "") {
     global RC_ENABLED, RC_PROJECT_ID, RC_API_KEY, RC_COLLECTION, RC_CFG_PATH, RC_UID, RC_DISPLAY_NAME, RC_DEVICE_ALIAS
@@ -1665,6 +1667,7 @@ RC_PatchDirectHeartbeat(state, nowMs) {
         "remoteRestartSupported",1,"remoteRestartVersion",String(PAYLOAD_BUILD_VERSION),
         "currentStep",RC_PublicDetail(CURRENT_STEP_NAME),"currentStepLevel",CURRENT_STEP_LEVEL,
         "currentStepDetail",RC_PublicDetail(CURRENT_STEP_DETAIL),
+        "lrmcResumeState",state = "RUN" ? RC_LRMC_RESUME_STATE : "",
         "currentServer",CURRENT_SERVER_TARGET,"currentServerLabel",label,"currentServerIndex",idx,"currentServerTotal",total,
         "verifiedServer",IsObject(SERVER_LOGIN_PROOF) ? SERVER_LOGIN_PROOF.target : "",
         "serverScheduleEnabled",SERVER_SCHEDULE_ENABLED,"serverScheduleJson",RC_BuildStringArrayJson(SERVER_SCHEDULE_LIST),

@@ -14,6 +14,21 @@ function historyContext() {
 const source = await fs.readFile(new URL('../../remote-control-web/company-bridge-client.js', import.meta.url), 'utf8');
 const {companyView, assertCompanyReady, companyRequestUpdate, companyRequestStatus, directOptions} = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
 const uid='MYTUFPC_4e8bb5ec68f3', now=1793934000000;
+
+// 命令回覆與遊戲進度是兩個時間點。只有同一輪執行的任務活動可以顯示為恢復。
+test('網頁區分恢復檢查、已送鍵、日誌確認與未恢復，不使用過期回報',()=>{
+ const ctx=vm.createContext({});
+ vm.runInContext(functions(['resumeProgress']),ctx);
+ const doc={uid,directControlVersion:2,directSession:'a',directCommandSession:'a',
+  status:'RUN',nonce:2,directCommandNonce:2,lastAckNonce:2,desiredState:'RUN',lastAckResult:'ACCEPTED'};
+ for(const [state,kind] of Object.entries({CHECKING:'waiting',SENT:'waiting',ACTIVE:'acked',FAILED:'rejected',UNCONFIRMED:'rejected'})){
+  const view=companyView({...doc,directInfo:{lrmcResumeState:state}});
+  assert.equal(ctx.resumeProgress(view).kind,kind);
+  assert.equal(ctx.resumeProgress({...view,directSession:'b'}),null);
+  assert.equal(ctx.resumeProgress({...view,status:'PAUSE'}),null);
+ }
+ assert.equal(ctx.resumeProgress(companyView(doc)),null);
+});
 const raw=()=>({state:'STOP',nonce:3,controlSecret:'never', companyBridge:{version:1,enabled:true,epoch:'new',heartbeatAt:now}, companySnapshot:{uid,state:'RUN',online:true,lastHeartbeat:now,nonce:149,desiredSettingsRevision:4}, companyRequest:null});
 test('heartbeat cursor ahead of precise ACK cannot mark a pending command successful',()=>{
  const snapshot=projectCompanySnapshot({device:{uid,state:'RUN',command_nonce:128,last_nonce:128},commands:[

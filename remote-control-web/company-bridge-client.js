@@ -13,7 +13,7 @@ const directSettings = [
 ];
 const directStatus = [
   "schemaVersion", "displayName", "remoteRestartSupported", "remoteRestartVersion",
-  "currentStep", "currentStepLevel", "currentStepDetail", "currentServer", "currentServerLabel",
+  "currentStep", "currentStepLevel", "currentStepDetail", "lrmcResumeState", "currentServer", "currentServerLabel",
   "currentServerIndex", "currentServerTotal", "verifiedServer", "serverScheduleEnabled", "serverScheduleJson",
   "serverProgressSchemaVersion", "serverCycleKey", "serverCompletedCycleJson", "serverCompletedCount",
   "serverAllCompletedToday", "serverSwitchNotifyPending", "pendingServerSwitchName", "pendingServerSwitchIndex",
