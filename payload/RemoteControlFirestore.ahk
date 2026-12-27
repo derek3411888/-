@@ -112,7 +112,7 @@ RC_Init(cfgPath, onStateChangedCallback := "", onSettingsChangedCallback := "") 
     ; Firestore discovery 欄位自動帶入，不要求使用者到執行端配對。
     RCSH_Init(cfgPath)
     if (RCSH_TRANSPORT = "firestore")
-        RC_Log("控制來源為 GitHub Pages／Firebase 直連，僅接受暫停、恢復與停止")
+        RC_Log("控制來源為 GitHub Pages／Firebase 直連，支援流程、排程及遠端設定")
 
     RC_StartupRestoreDesiredState()
 
@@ -190,8 +190,11 @@ RC_Shutdown(cleanFinalExit := false) {
     try RC_FinalizeActiveStopAck("shutdown", false)
     try RC_TryFlushPendingCommandAck("shutdown")
     RC_PatchClientState("OFFLINE", true)
-    if (RCSH_TRANSPORT = "firestore")
+    if (RCSH_TRANSPORT = "firestore") {
+        ; 直連快照只代表本輪可驗證的遊戲，不讓已退出的執行緒留下可重用影像。
+        try RC_DeleteRuntimeSnapshot()
         return
+    }
     try RCSH_Shutdown()
     if (cleanFinalExit && RC_CLEAR_SNAPSHOT_ON_CLEAN_EXIT)
         RC_DeleteRuntimeSnapshot()
@@ -253,7 +256,7 @@ RC_RecordRuntimeEvent(name, detail := "", level := "INFO") {
     RC_LAST_EVENT_AT := nowMs
 }
 
-RC_BuildRecentEventsJson() {
+RC_BuildRecentEventsJson(publicOnly := false) {
     global RC_RECENT_EVENTS
     json := "["
     for idx, item in RC_RECENT_EVENTS {
@@ -261,8 +264,8 @@ RC_BuildRecentEventsJson() {
             json .= ","
         json .= "{"
         json .= '"at":' item.at ","
-        json .= '"name":"' RC_JsonEsc(item.name) '",'
-        json .= '"detail":"' RC_JsonEsc(item.detail) '",'
+        json .= '"name":"' RC_JsonEsc(publicOnly ? RC_PublicDetail(item.name,80) : item.name) '",'
+        json .= '"detail":"' RC_JsonEsc(publicOnly ? RC_PublicDetail(item.detail) : item.detail) '",'
         json .= '"level":"' RC_JsonEsc(item.level) '"'
         json .= "}"
     }
@@ -281,12 +284,16 @@ RC_BuildStringArrayJson(values) {
     return json "]"
 }
 
-RC_PublishRuntimeSnapshot(dataUri, capturedAt, reason := "", width := 0, height := 0, level := "INFO") {
-    global RC_ENABLED, RC_UID
+RC_PublishRuntimeSnapshot(dataUri, capturedAt, reason := "", width := 0, height := 0, level := "INFO", gameSession := "") {
+    global RC_ENABLED, RC_UID, RUN_ID
     if !RC_ENABLED
         return false
-    if (RCSH_TRANSPORT = "firestore")
-        return false
+    direct := RCSH_TRANSPORT = "firestore"
+    if direct {
+        if (gameSession = "" || gameSession != RUN_ID || !RegExMatch(dataUri,"^data:image/jpeg;base64,[A-Za-z0-9+/]+=*$"))
+            return false
+        reason := "鳴潮遊戲視窗 · 已裁去 UID 區域"
+    }
     selfHostedOk := RCSH_IsAvailable()
         ? RCSH_PublishRuntimeSnapshot(dataUri, capturedAt, reason, width, height, level) : false
     if RCSH_IsPrimary()
@@ -301,7 +308,9 @@ RC_PublishRuntimeSnapshot(dataUri, capturedAt, reason := "", width := 0, height 
 
     body := "{"
     body .= '"fields":{'
-    body .= '"docKind":{"stringValue":"media"},'
+    body .= '"docKind":{"stringValue":"' (direct ? "game-window-v2" : "media") '"},'
+    if direct
+        body .= '"gameSession":{"stringValue":"' RC_JsonEsc(gameSession) '"},'
     body .= '"clientUid":{"stringValue":"' RC_JsonEsc(RC_UID) '"},'
     body .= '"latestScreenshotDataUri":{"stringValue":"' RC_JsonEsc(dataUri) '"},'
     body .= '"latestScreenshotAt":{"integerValue":"' capturedAt '"},'
@@ -312,6 +321,8 @@ RC_PublishRuntimeSnapshot(dataUri, capturedAt, reason := "", width := 0, height 
     body .= "}"
 
     url := RC_ClientMediaDocUrl()
+    if direct
+        url .= "&updateMask.fieldPaths=gameSession"
     url .= "&updateMask.fieldPaths=docKind"
     url .= "&updateMask.fieldPaths=clientUid"
     url .= "&updateMask.fieldPaths=latestScreenshotDataUri"
@@ -1015,7 +1026,12 @@ RC_ProcessRemoteSettings(resp) {
     global RC_LAST_SETTINGS_SEEN_REVISION, RC_LAST_SETTINGS_APPLIED_REVISION
 
     revision := RC_JsonGetInteger(resp, "desiredSettingsRevision", 0)
-    if (revision <= 0)
+    if (revision <= 0 || revision > 2147483647)
+        return
+    ; 直連新版只接受由網頁同一筆交易寫入的版本，忽略舊自架／橋接文件的未套用值。
+    direct := RCSH_TRANSPORT = "firestore"
+    if direct && (revision != RC_JsonGetInteger(resp,"directSettingsRevision",0)
+        || revision <= RC_LAST_SETTINGS_APPLIED_REVISION || revision > Max(RC_LAST_SETTINGS_APPLIED_REVISION, RC_LAST_SETTINGS_SEEN_REVISION)+1)
         return
     if (revision <= RC_LAST_SETTINGS_SEEN_REVISION) {
         ; 已套用的設定只補送 durable ACK，不再次呼叫設定處理器。
@@ -1034,26 +1050,43 @@ RC_ProcessRemoteSettings(resp) {
 
     settings := {
         revision: revision,
-        schemaVersion: RC_JsonGetInteger(resp, "desiredSettingsSchemaVersion", 1),
+        schemaVersion: RC_JsonGetInteger(resp, "desiredSettingsSchemaVersion", direct ? 0 : 1),
         serverScheduleEnabled: RC_JsonGetBoolean(resp, "desiredServerScheduleEnabled", false),
         serverScheduleList: RC_JsonGetString(resp, "desiredServerScheduleList"),
         mailNotifyEnabled: RC_JsonGetBoolean(resp, "desiredMailNotifyEnabled", false),
         runtimeDiagnosticsEnabled: RC_JsonGetBoolean(resp, "desiredRuntimeDiagnosticsEnabled", true),
-        runtimeDiagnosticsIntervalSec: RC_JsonGetInteger(resp, "desiredRuntimeDiagnosticsIntervalSec", 60),
-        runtimeDiagnosticsErrorKeepCount: RC_JsonGetInteger(resp, "desiredRuntimeDiagnosticsErrorKeepCount", 30),
-        maxRestartCount: RC_JsonGetInteger(resp, "desiredMaxRestartCount", 10),
+        runtimeDiagnosticsIntervalSec: RC_JsonGetInteger(resp, "desiredRuntimeDiagnosticsIntervalSec", direct ? -1 : 60),
+        runtimeDiagnosticsErrorKeepCount: RC_JsonGetInteger(resp, "desiredRuntimeDiagnosticsErrorKeepCount", direct ? -1 : 30),
+        maxRestartCount: RC_JsonGetInteger(resp, "desiredMaxRestartCount", direct ? -1 : 10),
         liveQualityProfile: RCSH_NormalizeLiveQualityProfile(
             RC_JsonGetString(resp, "desiredLiveQualityProfile"))
     }
 
     for key, value in GM_ReadMaintenanceDesired(resp).OwnProps()
         settings.%key% := value
+    directError := ""
+    if direct {
+        ; 不接受公開文件傳入的 SMTP、直播、任意參數或未經驗證的維護覆寫。
+        try {
+            for name,kind in Map("desiredServerScheduleEnabled","boolean","desiredServerScheduleList","string",
+                "desiredSettingsSchemaVersion","integer","desiredRuntimeDiagnosticsEnabled","boolean",
+                "desiredRuntimeDiagnosticsIntervalSec","integer","desiredRuntimeDiagnosticsErrorKeepCount","integer",
+                "desiredMaxRestartCount","integer","desiredMaintenanceEnabled","boolean") {
+                if !RegExMatch(resp,'"' name '"\s*:\s*\{\s*"' kind 'Value"\s*:')
+                    throw Error("缺少必要設定：" name)
+            }
+            settings.directOptions := RC_ParseDirectOptions(resp)
+        } catch as err
+            directError := err.Message
+    }
     resultCode := "REJECTED"
     resultDetail := "裝置未完成遠端設定處理"
     applied := false
     previousSettingsCritical := Critical("On")
     try {
-        if (settings.schemaVersion != 1) {
+        if directError != "" {
+            resultCode := "INVALID_SETTINGS", resultDetail := directError
+        } else if (settings.schemaVersion != 1) {
             resultCode := "UNSUPPORTED_SCHEMA"
             resultDetail := "不支援的遠端設定格式版本：" settings.schemaVersion
         } else if (RC_ON_SETTINGS_CHANGED = "") {
@@ -1503,22 +1536,170 @@ RC_ReadServerSwitchNotifyStatus() {
     }
 }
 
-; GitHub Pages 只需最小心跳。遮罩保留舊橋接資料與同時送達的命令，
-; 不把螢幕、日誌、設定或路徑上傳。游標只供網頁配置下一個序號，不代表 ACK。
+; GitHub Pages 不需登入，回傳採用明確白名單。例外、命令列、完整路徑及郵件內容
+; 只留在電腦端，避免透過步驟說明、錯誤摘要或 ACK 間接出現在公開文件。
+RC_PublicDetail(text,limit := 300) {
+    value := Trim(RegExReplace(String(text),"[\x00-\x1f]+"," "))
+    if RegExMatch(value,"i)[a-z]:[\\/]|\\\\|@[\w.-]+\.[a-z]{2,}|(?:https?|file)://|smtp|password|token|密碼|憑證|授權碼|驗證碼|帳號[:：]|UID\s*[:：=]|\b\d{8,}\b")
+        return "詳細內容僅保留在本機"
+    return SubStr(value,1,limit)
+}
+
+; 僅列出本機介面允許同步的欄位。INI 的區段與鍵名由腳本決定，網頁不能傳入路徑、
+; 程式、FFmpeg 參數或郵件設定。型別與範圍同時用於心跳、讀取及暫存檔驗證。
+RC_DirectOptions() {
+    static options := Map(
+        "DeviceAlias",["remote_control","device_alias","text","",60],
+        "DisplayName",["remote_control","display_name","text","",100],
+        "ServerSwitchX",["server_schedule","switch_x","number",640,0,16383],
+        "ServerSwitchY",["server_schedule","switch_y","number",549,0,16383],
+        "RecordingEnabled",["screen_recording","enabled","bool",0],
+        "RecordingSimple",["screen_recording","use_simple_params","bool",1],
+        "RecordingQuality",["screen_recording","quality_preset","choice","balanced","balanced|high|low|custom"],
+        "RecordingFps",["screen_recording","fps","number",30,10,120],
+        "RecordingCrf",["screen_recording","crf","number",23,0,51],
+        "RecordingKeep",["screen_recording","keep_final_count","number",5,1,50],
+        "RecordingStopMode",["screen_recording","stop_mode","choice","reward_end","reward_end|lrmc_task_end"],
+        "RecordingStopTask",["screen_recording","stop_lrmc_task","text","",160])
+    return options
+}
+
+RC_DirectOptionValue(value,spec) {
+    if spec[3] = "number" {
+        if !RegExMatch(String(value),"^\d{1,5}$") || value < spec[5] || value > spec[6]
+            throw Error("數值不在可用範圍")
+        return Integer(value)
+    }
+    if spec[3] = "bool" {
+        if !(String(value) == "1" || String(value) == "0")
+            throw Error("非布林值")
+        return Integer(value)
+    }
+    if spec[3] = "choice" {
+        for choice in StrSplit(spec[5],"|") {
+            if value == choice
+                return value
+        }
+        throw Error("無效的選項")
+    }
+    value := Trim(String(value))
+    if StrLen(value)>spec[5] || RegExMatch(value,'[\x00-\x1f\x7f"\\]|[a-zA-Z]:/|://|@[\w.-]+\.[a-zA-Z]{2,}|^\x27|\x27$')
+        throw Error("文字過長、含控制字元、郵件或路徑")
+    return value
+}
+
+RC_ReadDirectOptions() {
+    global RC_CFG_PATH
+    values := Map()
+    for suffix,spec in RC_DirectOptions() {
+        value := RC_IniReadSafe(RC_CFG_PATH,spec[1],spec[2],String(spec[4]))
+        try values[suffix] := RC_DirectOptionValue(value,spec)
+        catch
+            values[suffix] := spec[4]
+    }
+    return values
+}
+
+RC_ParseDirectOptions(resp) {
+    values := Map()
+    for suffix,spec in RC_DirectOptions() {
+        field := "desired" suffix
+        try {
+            ; 公開文件可能保留舊版欄位或型別不符，拒收缺欄及巢狀物件，避免誤套預設。
+            kind := spec[3] = "bool" ? "boolean" : (spec[3] = "number" ? "integer" : "string")
+            if !RegExMatch(resp,'"' field '"\s*:\s*\{\s*"' kind 'Value"\s*:')
+                throw Error("缺少欄位或型別不符")
+            if spec[3] = "bool"
+                value := RC_JsonGetBoolean(resp,field,-1)
+            else if spec[3] = "number"
+                value := RC_JsonGetInteger(resp,field,-1)
+            else
+                value := RC_JsonGetString(resp,field)
+            values[suffix] := RC_DirectOptionValue(value,spec)
+        } catch
+            throw Error("設定欄位錯誤：" suffix)
+    }
+    if values["RecordingEnabled"] && values["RecordingStopMode"] = "lrmc_task_end" && values["RecordingStopTask"] = ""
+        throw Error("請指定停止錄影的 LRMCAI 任務名稱")
+    return values
+}
+
+; REST 只改寫心跳所屬欄位。詳細狀態放在獨立 map，不合併舊橋接或過期設定，
+; 也不覆蓋同一文件上由網頁交易寫入的命令、設定及歷史。
+RC_DirectFields(fields,booleanNames := "") {
+    result := ""
+    for name,value in fields {
+        if InStr("|" booleanNames "|","|" name "|",true)
+            typed := '{"booleanValue":' (value ? "true" : "false") '}'
+        else if Type(value) = "Integer"
+            typed := '{"integerValue":"' value '"}'
+        else
+            typed := '{"stringValue":"' RC_JsonEsc(value) '"}'
+        result .= (A_Index > 1 ? "," : "") '"' name '":' typed
+    }
+    return result
+}
+
 RC_PatchDirectHeartbeat(state, nowMs) {
     global RC_UID, RC_LAST_NONCE, PAYLOAD_BUILD_VERSION, RC_LAST_HEARTBEAT_OK, RC_LAST_ERROR_MSG
+    global RC_LAST_SETTINGS_SEEN_REVISION, RC_DISPLAY_NAME, RC_LAST_EVENT_AT, RC_RECENT_EVENTS
+    global SERVER_SCHEDULE_ENABLED, SERVER_SCHEDULE_LIST, SERVER_SCHEDULE_INDEX, CURRENT_SERVER_TARGET
+    global CURRENT_STEP_NAME, CURRENT_STEP_DETAIL, CURRENT_STEP_LEVEL, RUN_ID
+    global SCREEN_RECORDING_ENABLED, __SCREEN_RECORDING_ACTIVE, __SCREEN_RECORDING_PID
+    global SERVER_LOGIN_PROOF, __DIRECT_RECORDING_FAILURE_AT
     fields := Map("uid", RC_UID, "computerName", A_ComputerName, "status", state,
         "lastHeartbeat", nowMs, "payloadVersion", String(PAYLOAD_BUILD_VERSION),
-        "directControlVersion", 1, "directCursor", RC_LAST_NONCE)
-    url := RC_ClientDocUrl() "&mask.fieldPaths=lastHeartbeat"
-    body := '{"fields":{'
-    for name, value in fields {
-        url .= "&updateMask.fieldPaths=" name
-        body .= (A_Index > 1 ? "," : "") '"' name '":'
-        body .= (Type(value) = "Integer" ? '{"integerValue":"' value '"}'
-            : '{"stringValue":"' RC_JsonEsc(value) '"}')
+        "directControlVersion", 2, "directCursor", RC_LAST_NONCE, "directSession", RUN_ID)
+    progress := RC_ReadServerProgress(), notify := RC_ReadServerSwitchNotifyStatus()
+    settings := RC_ReadEffectiveRemoteSettings(), recording := RC_ReadRecordingStatus()
+    active := __SCREEN_RECORDING_ACTIVE && __SCREEN_RECORDING_PID > 0 && !!ProcessExist(__SCREEN_RECORDING_PID)
+    if !active && __DIRECT_RECORDING_FAILURE_AT > recording.updatedMs {
+        recording.available := true, recording.state := "start_failed", recording.updatedMs := __DIRECT_RECORDING_FAILURE_AT
+        recording.detail := "錄影啟動失敗，請在電腦端確認輸出位置可寫及 FFmpeg 設定。"
     }
-    r := RC_HttpRequest("PATCH", url, body "}}")
+    total := SERVER_SCHEDULE_ENABLED ? SERVER_SCHEDULE_LIST.Length : 0
+    idx := total ? SERVER_SCHEDULE_INDEX : 0
+    label := idx && CURRENT_SERVER_TARGET != "" ? idx "/" total " | " CURRENT_SERVER_TARGET : CURRENT_SERVER_TARGET
+    ; 排程目標與登入驗證分開報告，不能拿下一服索引當成已經進入該服。
+    details := Map("schemaVersion",8,"displayName",RC_PublicDetail(RC_DISPLAY_NAME,100),
+        "remoteRestartSupported",1,"remoteRestartVersion",String(PAYLOAD_BUILD_VERSION),
+        "currentStep",RC_PublicDetail(CURRENT_STEP_NAME),"currentStepLevel",CURRENT_STEP_LEVEL,
+        "currentStepDetail",RC_PublicDetail(CURRENT_STEP_DETAIL),
+        "currentServer",CURRENT_SERVER_TARGET,"currentServerLabel",label,"currentServerIndex",idx,"currentServerTotal",total,
+        "verifiedServer",IsObject(SERVER_LOGIN_PROOF) ? SERVER_LOGIN_PROOF.target : "",
+        "serverScheduleEnabled",SERVER_SCHEDULE_ENABLED,"serverScheduleJson",RC_BuildStringArrayJson(SERVER_SCHEDULE_LIST),
+        "serverProgressSchemaVersion",1,"serverCycleKey",progress.cycleKey,"serverCompletedCycleJson",progress.completedJson,
+        "serverCompletedCount",progress.completedCount,"serverAllCompletedToday",progress.allCompleted,
+        "serverSwitchNotifyPending",notify.pending,"pendingServerSwitchName",notify.pendingTarget,
+        "pendingServerSwitchIndex",notify.pendingIndex,"pendingServerSwitchSource",notify.pendingSource,
+        "lastServerSwitchCompletedName",notify.lastTarget,"lastServerSwitchCompletedIndex",notify.lastIndex,
+        "lastServerSwitchCompletedTotal",notify.lastTotal,"lastServerSwitchCompletedSource",notify.lastSource,
+        "lastServerSwitchCompletedAt",notify.lastCompletedAt,
+        "recentEventsJson",RC_BuildRecentEventsJson(true),"recentEventCount",RC_RECENT_EVENTS.Length,
+        "lastRuntimeEventAt",RC_LAST_EVENT_AT,"gameMaintenanceJson",GM_PublicStatusJson(),
+        "recordingEnabled",SCREEN_RECORDING_ENABLED,"recordingActive",active,
+        "recordingState",active ? "recording" : recording.state,"recordingStateDetail",RC_PublicDetail(recording.detail),
+        "recordingStateUpdatedAt",recording.updatedMs,"recordingStatusAvailable",recording.available || active,
+        "remoteSettingsSchemaVersion",1,"effectiveSettingsRevision",settings.revision,
+        "directSettingsCursor",RC_LAST_SETTINGS_SEEN_REVISION,"lastSettingsAckRevision",settings.lastAckRevision,
+        "lastSettingsAckResult",settings.lastAckResult,"lastSettingsAckDetail",RC_PublicDetail(settings.lastAckDetail),
+        "lastSettingsAckApplied",settings.lastAckApplied,"lastSettingsAckAt",settings.lastAckAt)
+    for key in ["serverScheduleEnabled","serverScheduleList","runtimeDiagnosticsEnabled","runtimeDiagnosticsIntervalSec",
+        "runtimeDiagnosticsErrorKeepCount","maxRestartCount","maintenanceEnabled","maintenanceRefreshRequestId"]
+        details["effective" StrUpper(SubStr(key,1,1)) SubStr(key,2)] := settings.%key%
+    flags := "remoteRestartSupported|serverScheduleEnabled|serverAllCompletedToday|serverSwitchNotifyPending"
+        . "|recordingEnabled|recordingActive|recordingStatusAvailable|lastSettingsAckApplied"
+        . "|effectiveServerScheduleEnabled|effectiveRuntimeDiagnosticsEnabled|effectiveMaintenanceEnabled"
+    for suffix,value in RC_ReadDirectOptions() {
+        details["effective" suffix] := value
+        if RC_DirectOptions()[suffix][3] = "bool"
+            flags .= "|effective" suffix
+    }
+    url := RC_ClientDocUrl() "&mask.fieldPaths=lastHeartbeat&updateMask.fieldPaths=directInfo"
+    for name in fields
+        url .= "&updateMask.fieldPaths=" name
+    body := '{"fields":{' RC_DirectFields(fields) ',"directInfo":{"mapValue":{"fields":{' RC_DirectFields(details,flags) '}}}}}'
+    r := RC_HttpRequest("PATCH", url, body)
     if r.ok {
         RC_LAST_HEARTBEAT_OK := nowMs
         return true
@@ -1536,8 +1717,12 @@ RC_PatchClientState(state, isShutdown) {
     global SCREEN_RECORDING_ENABLED, __SCREEN_RECORDING_ACTIVE, __SCREEN_RECORDING_PID
     global PAYLOAD_BUILD_VERSION
     nowMs := RC_UnixMs()
-    if (RCSH_TRANSPORT = "firestore")
+    if (RCSH_TRANSPORT = "firestore") {
+        ; 正常關窗、錄影封口和通知可能跨過下一次心跳，不可在 STOP 尚未完成時誤報 RUN。
+        if !isShutdown && IsObject(RC_ACTIVE_STOP_ACK)
+            state := "STOP"
         return RC_PatchDirectHeartbeat(state, nowMs)
+    }
     recentLog := SupportLog_CurrentSummary()
     selfHostedOk := RCSH_IsAvailable() ? RCSH_SendHeartbeat(state, recentLog) : false
     if (RCSH_IsPrimary() && !RCSH_ShouldWriteFirestore())
@@ -1562,8 +1747,7 @@ RC_PatchClientState(state, isShutdown) {
     recordingActive := __SCREEN_RECORDING_ACTIVE && __SCREEN_RECORDING_PID > 0
         && ProcessExist(__SCREEN_RECORDING_PID) ? true : false
     recordingDetail := SubStr(recording.detail, 1, 1000)
-    performanceJson := PerformanceTelemetry_ReadFirestoreJson()
-    performanceAvailable := performanceJson != ""
+
 
     body := "{"
     body .= '"fields":{'
@@ -1631,9 +1815,7 @@ RC_PatchClientState(state, isShutdown) {
     body .= '"recentLogCapturedAt":{"integerValue":"' nowMs '"},'
     body .= '"recentLogTruncated":{"booleanValue":' (recentLog.truncated ? "true" : "false") '},'
     body .= '"recentLogSourceBytes":{"integerValue":"' recentLog.sourceBytes '"},'
-    body .= '"performanceSchemaVersion":{"integerValue":"1"},'
-    body .= '"performanceStatusAvailable":{"booleanValue":' (performanceAvailable ? "true" : "false") '},'
-    body .= '"performanceJson":{"stringValue":"' RC_JsonEsc(performanceJson) '"},'
+
     body .= '"recordingStatusAvailable":{"booleanValue":' (recording.available ? "true" : "false") '},'
     body .= '"recordingEnabled":{"booleanValue":' (SCREEN_RECORDING_ENABLED ? "true" : "false") '},'
     body .= '"recordingActive":{"booleanValue":' (recordingActive ? "true" : "false") '},'
@@ -1716,9 +1898,7 @@ RC_PatchClientState(state, isShutdown) {
     url .= "&updateMask.fieldPaths=recentLogCapturedAt"
     url .= "&updateMask.fieldPaths=recentLogTruncated"
     url .= "&updateMask.fieldPaths=recentLogSourceBytes"
-    url .= "&updateMask.fieldPaths=performanceSchemaVersion"
-    url .= "&updateMask.fieldPaths=performanceStatusAvailable"
-    url .= "&updateMask.fieldPaths=performanceJson"
+
     url .= "&updateMask.fieldPaths=recordingStatusAvailable"
     url .= "&updateMask.fieldPaths=recordingEnabled"
     url .= "&updateMask.fieldPaths=recordingActive"
@@ -2281,7 +2461,7 @@ RC_SendCommandAckHttp(ack) {
         body .= '"lastAckNonce":{"integerValue":"' ack.nonce '"},'
         body .= '"lastAckState":{"stringValue":"' RC_JsonEsc(ack.state) '"},'
         body .= '"lastAckResult":{"stringValue":"' RC_JsonEsc(ack.result) '"},'
-        body .= '"lastAckDetail":{"stringValue":"' RC_JsonEsc(ack.detail) '"},'
+        body .= '"lastAckDetail":{"stringValue":"' RC_JsonEsc(RCSH_TRANSPORT = "firestore" ? RC_PublicDetail(ack.detail) : ack.detail) '"},'
         body .= '"lastAckServerIndex":{"integerValue":"' ack.serverIndex '"},'
         body .= '"lastAckServerName":{"stringValue":"' RC_JsonEsc(ack.serverName) '"},'
         body .= '"lastAckAt":{"integerValue":"' ack.ackAt '"}'
@@ -2389,6 +2569,11 @@ RC_PatchSettingsAck(revision, resultCode, resultDetail, applied, ackAt := 0) {
     global RC_LAST_SETTINGS_APPLIED_REVISION, RC_CFG_PATH
     global CURRENT_SERVER_TARGET, SERVER_SCHEDULE_ENABLED, SERVER_SCHEDULE_INDEX, SERVER_SCHEDULE_LIST
     nowMs := (ackAt > 0 ? ackAt : RC_UnixMs())
+    if (RCSH_TRANSPORT = "firestore") {
+        ; 設定結果及實際生效值一起回報；失敗時下一次心跳會再從 INI 讀取結果。
+        RC_ReportRuntimeState()
+        return
+    }
     if RCSH_IsPrimary() {
         if !RCSH_SendSettingsAck(revision, resultCode, resultDetail, applied) {
             RC_Log("Self-hosted settings ACK failed; local applied revision remains durable", "WARN")
@@ -2462,22 +2647,35 @@ RC_PatchSettingsAck(revision, resultCode, resultDetail, applied, ackAt := 0) {
 }
 
 RC_FirestoreGetClientDoc() {
-    ; 僅接受新版頁面在同一筆交易寫入的指令。舊命令、設定及自架切換欄位
-    ; 都不能在下次開機時觸發操作，即使舊文件的序號高於本機游標。
+    ; 設定可離線預存，命令限當次執行。採用固定欄位遮罩，舊橋接、郵件與機密欄位都不讀取。
     if (RCSH_TRANSPORT = "firestore") {
-        url := RC_ClientDocUrl() "&mask.fieldPaths=directCommandNonce&mask.fieldPaths=nonce"
-        url .= "&mask.fieldPaths=desiredState&mask.fieldPaths=lastAckNonce&mask.fieldPaths=lastAckState"
-        r := RC_HttpRequest("GET", url, "")
+        global RUN_ID
+        url := RC_ClientDocUrl()
+        for key in ["directCommandNonce","directCommandSession","nonce","desiredState","requestedServerIndex",
+            "requestedServerName","lastAckNonce","lastAckState","lastAckResult","lastAckDetail","lastAckAt",
+            "lastAckServerIndex","lastAckServerName","directSettingsRevision","desiredSettingsSchemaVersion",
+            "desiredSettingsRevision","desiredServerScheduleEnabled","desiredServerScheduleList",
+            "desiredRuntimeDiagnosticsEnabled","desiredRuntimeDiagnosticsIntervalSec","desiredRuntimeDiagnosticsErrorKeepCount",
+            "desiredMaxRestartCount","desiredMaintenanceEnabled","desiredMaintenanceRefreshRequestId"]
+            url .= "&mask.fieldPaths=" key
+        for suffix in RC_DirectOptions()
+            url .= "&mask.fieldPaths=desired" suffix
+        r := RC_HttpRequest("GET",url,"")
         if !r.ok {
-            if (r.status != 404)
-                RC_Log("Firebase 命令讀取失敗：" r.msg, "WARN")
+            if r.status != 404
+                RC_Log("Firebase 命令讀取失敗：" r.msg,"WARN")
             return ""
         }
-        nonce := RC_JsonGetInteger(r.body, "nonce", 0)
-        if (nonce <= 0 || nonce != RC_JsonGetInteger(r.body, "directCommandNonce", 0))
-            return ""
-        state := RC_JsonGetString(r.body, "desiredState")
-        return (state = "RUN" || state = "PAUSE" || state = "STOP") ? r.body : ""
+        nonce := RC_JsonGetInteger(r.body,"nonce",0)
+        state := RC_JsonGetString(r.body,"desiredState")
+        if nonce > 0 && nonce <= 2147483647 && nonce = RC_JsonGetInteger(r.body,"directCommandNonce",0)
+            && RC_JsonGetString(r.body,"directCommandSession") == RUN_ID
+            && RegExMatch(state,"^(RUN|PAUSE|STOP|RESTART_UPDATE|SWITCH_SERVER|COMPLETE_SERVER)$")
+            return r.body
+        ; 沒有有效命令仍須處理設定，不把殘留的 STOP 或切服動作帶入下一輪。
+        if !RC_ShouldDeferCommandsForRestart()
+            RC_ProcessRemoteSettings(r.body)
+        return ""
     }
     ; 命令與遠端設定共用原有這一次 GET，不增加 Firestore 讀取次數。
     url := RC_ClientDocUrl()
@@ -2581,11 +2779,12 @@ RC_JsonGetBoolean(jsonText, fieldName, defaultVal := false) {
     p := '"' fieldName '"\s*:\s*\{[^\}]*"booleanValue"\s*:\s*(true|false)'
     if RegExMatch(jsonText, p, &m)
         return StrLower(m[1]) = "true"
-    return defaultVal ? true : false
+    ; 直連欄位使用 -1 區分缺值與明確關閉，不能把缺值轉成 true 而開啟錄影。
+    return defaultVal
 }
 
 RC_JsonEsc(txt) {
-    s := txt
+    s := RegExReplace(txt,"[\x00-\x08\x0b\x0c\x0e-\x1f]"," ")
     s := StrReplace(s, "\", "\\")
     s := StrReplace(s, '"', '\"')
     s := StrReplace(s, "`r", "\r")

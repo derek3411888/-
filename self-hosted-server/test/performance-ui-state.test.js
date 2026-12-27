@@ -20,7 +20,7 @@ function extractFunction(source, name) {
 
 for (const [label, url] of [
   ["self-hosted", new URL("../public/app.js", import.meta.url)],
-  ["company", new URL("../../remote-control-web/app.js", import.meta.url)],
+
 ]) {
   test(`${label} performance UI trusts a fresh healthy state over an old error`, async () => {
     const source = await readFile(url, "utf8");
@@ -59,7 +59,7 @@ test("both diagnostic layouts contain long text on narrow screens", async () => 
   ]);
   assert.match(selfCss, /\.transport-status\s*\{[^}]*min-width:\s*0[^}]*overflow-wrap:\s*anywhere[^}]*word-break:\s*break-word/s);
   assert.match(selfCss, /\.recording-paths\s*>\s*span\s*\{[^}]*white-space:\s*pre-wrap[^}]*overflow-wrap:\s*anywhere[^}]*word-break:\s*break-word/s);
-  assert.match(companyCss, /\.performance-notice\s*\{[^}]*min-width:\s*0[^}]*overflow-wrap:\s*anywhere[^}]*word-break:\s*break-word/s);
-  assert.match(companyCss, /\.recording-path-row\s+code\s*\{[^}]*white-space:\s*pre-wrap[^}]*overflow-wrap:\s*anywhere[^}]*word-break:\s*break-word/s);
-  assert.match(companyCss, /@media\s*\(max-width:\s*700px\)[\s\S]*\.recording-path-row\s*\{\s*grid-template-columns:\s*1fr/);
+  assert.doesNotMatch(companyCss, /performance-notice|recording-path-row/);
+  assert.match(companyCss, /\.command-status[^{}]*\{[^}]*overflow-wrap:\s*anywhere/);
+  assert.match(companyCss, /@media\s*\(max-width:\s*700px\)[\s\S]*\.settings-field-grid\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
 });

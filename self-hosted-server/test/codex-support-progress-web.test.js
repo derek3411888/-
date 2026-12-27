@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import test from "node:test";
 
-for (const relative of ["../public/app.js", "../../remote-control-web/app.js"]) {
+// 只有獨立自架網站仍提供此模組。
+for (const relative of ["../public/app.js"]) {
   const source = readFileSync(new URL(relative, import.meta.url), "utf8");
   const renderer = source.match(/function renderCodexProgressOverview\(view\) \{[\s\S]*?\n\}/)?.[0];
   assert.ok(renderer, `progress renderer missing: ${relative}`);

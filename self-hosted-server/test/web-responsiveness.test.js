@@ -59,53 +59,14 @@ function renderSupport(source, company, data) {
   return elements.get("btnAskCodex").disabled;
 }
 
-test("company Codex remains disabled even after a completed historical reply", () => {
-  assert.equal(renderSupport(companySource, true, completedCompany), true);
+test("公開版不再處理舊回報或送出請求", () => {
+  assert.doesNotMatch(companySource, /codex|__codex_support/i);
 });
 test("general send button unlocks immediately after the current final reply", () => {
   assert.equal(renderSupport(publicSource, false, {
     requestNonce: 9, statusNonce: 9, state: "QUEUED", queuedAt,
     responseState: "COMPLETED", responseAt: now - 1_000, codexTurnId: "turn-9", responseText: "完成了",
   }), false);
-});
-test("company pending, mismatched and stale replies still cannot bypass cooldown", () => {
-  for (const patch of [
-    { codexResponseState: "WAITING" }, { codexResponseState: "IN_PROGRESS" },
-    { codexResponseNonce: 8 }, { codexResponseAt: queuedAt - 1 },
-    { codexResponseTurnId: "" }, { codexResponseText: "" },
-  ]) assert.equal(renderSupport(companySource, true, { ...completedCompany, ...patch }), true);
-});
-
-async function submitCompany(data) {
-  let written;
-  let login;
-  const context = runFunctions(companySource, ["toInteger", "toMillis", "readField", "isCodexSupportCompleted", "requestCodexSupport"], {
-    window: { location: { assign: (url) => { login = url; } } }, CODEX_LOGIN_URL: "https://codex.sckang.cc/#codex",
-    Date: fixedDate, CODEX_SUPPORT_COOLDOWN_MS: 30_000, CODEX_SUPPORT_ACTION: "QUEUE_MESSAGE_V1",
-    CODEX_SUPPORT_DOC_ID: "__codex_support", COLLECTION: "clients", db: {}, doc: () => "support-ref",
-    codexSupportSending: false, codexSupportError: "", renderCodexSupportStatus() {},
-    selectedCodexSupportMessage: () => ({ mode: "CUSTOM", label: "自訂訊息", message: "下一筆" }),
-    selectedCodexLogDevice: () => ({ uid: "MYDESK", data: {} }),
-    codexAttachSelectedLog: { checked: false }, pcDropdown: { value: "MYDESK" },
-    runTransaction: async (_db, callback) => callback({
-      get: async () => ({ exists: () => true, data: () => data }),
-      set: (_ref, payload) => { written = payload; },
-    }),
-  });
-  await context.requestCodexSupport();
-  return { written, error: context.codexSupportError, login };
-}
-test("disabled company action cannot navigate or allocate another Firestore nonce", async () => {
-  const result = await submitCompany(completedCompany);
-  assert.equal(result.error, "");
-  assert.equal(result.written, undefined);
-  assert.equal(result.login, undefined);
-});
-test("disabled company action cannot modify a pending Firestore response", async () => {
-  const result = await submitCompany({ ...completedCompany, codexResponseState: "IN_PROGRESS" });
-  assert.equal(result.written, undefined);
-  assert.equal(result.error, "");
-  assert.equal(result.login, undefined);
 });
 
 test("central queue admits the next report under its lock after final reply", async () => {
@@ -137,33 +98,21 @@ test("central queue admits the next report under its lock after final reply", as
 
 test("overview does not rebuild hidden diagnostics and switching to diagnostics renders them", () => {
   const calls = [];
-  const names = ["renderGameMaintenance", "renderDeviceSummary", "renderFlowServerStatus", "refreshMeta", "renderPerformance", "renderRecordingStatus", "renderSnapshot", "renderRuntimeEvents", "renderHistory", "renderCommandStatus", "renderServerProgress", "renderServerSwitch", "renderSettingsPage", "setButtonsDisabled"];
+  const names = ["renderGameMaintenance", "renderDeviceSummary", "renderFlowServerStatus", "refreshMeta", "renderRecordingStatus", "renderSnapshot", "renderRuntimeEvents", "renderHistory", "renderCommandStatus", "renderServerProgress", "renderServerSwitch", "renderSettingsPage", "setButtonsDisabled"];
   const context = runFunctions(companySource, ["renderSelectedClient"], {
     activeView: "overview", sending: false,
     ...Object.fromEntries(names.map((name) => [name, () => calls.push(name)])),
   });
   context.renderSelectedClient();
-  for (const name of ["renderPerformance", "renderRecordingStatus", "renderRuntimeEvents", "renderHistory"])
+  for (const name of ["renderRecordingStatus", "renderRuntimeEvents", "renderHistory"])
     assert.equal(calls.includes(name), false, `${name} must wait until diagnostics is visible`);
   calls.length = 0;
   context.activeView = "diagnostics";
   context.renderSelectedClient();
-  for (const name of ["renderPerformance", "renderRecordingStatus", "renderRuntimeEvents", "renderHistory"])
+  for (const name of ["renderRecordingStatus", "renderRuntimeEvents", "renderHistory"])
     assert.equal(calls.includes(name), true, `${name} must remain available on diagnostics`);
 });
-test("unchanged performance JSON is parsed once and refreshed on changed data", () => {
-  let parses = 0;
-  const context = runFunctions(companySource, ["toInteger", "toMillis", "toBoolean", "readField", "readPerformanceSnapshot"], {
-    performanceSnapshotCache: null,
-    JSON: { parse: (text) => { parses++; return JSON.parse(text); } },
-  });
-  const data = { performanceSchemaVersion: 1, performanceStatusAvailable: true, performanceJson: '{"current":{"fps":60},"points":[{"at":1000,"fps":60}]}' };
-  assert.equal(context.readPerformanceSnapshot(data).current.fps, 60);
-  assert.equal(context.readPerformanceSnapshot({ ...data }).current.fps, 60);
-  assert.equal(parses, 1);
-  assert.equal(context.readPerformanceSnapshot({ ...data, performanceJson: '{"current":{"fps":45}}' }).current.fps, 45);
-  assert.equal(parses, 2);
-});
+
 test("client listener applies only changed documents and does not touch unrelated cached clients", () => {
   const selected = { uid: "selected", status: "RUN" };
   let subscribe;
@@ -192,7 +141,7 @@ test("unrelated client changes still refresh selected-device age-dependent summa
   const context = runFunctions(companySource, ["toInteger", "toMillis", "readField", "normalizeStatus", "isClientOnline", "renderClients"], {
     Date: fixedDate, OFFLINE_THRESHOLD_MS: 30_000,
     cache: new Map([["selected", { status: "RUN", lastHeartbeat: 1 }]]), pcDropdown: dropdown,
-    document: { createElement: () => ({}) }, statusMsg: {}, maintenanceNotice: "",
+    document: { createElement: () => ({dataset:{}}) }, statusMsg: {}, maintenanceNotice: "",
     startSelectedMediaSubscription() {}, renderSelectedClient: () => calls.push("full"),
     renderDeviceSummary: () => calls.push("summary"), renderFlowServerStatus: () => calls.push("flow"),
   });
@@ -202,31 +151,6 @@ test("unrelated client changes still refresh selected-device age-dependent summa
   assert.equal(calls.includes("flow"), true);
 });
 
-test("unchanged canvas skips repaint but resize and error events repaint the same visual", () => {
-  let paints = 0;
-  let width = 480;
-  let eventsJson = "[]";
-  const canvas = {
-    getBoundingClientRect: () => ({ width, height: 210 }),
-    getContext: () => new Proxy({}, { get: (_target, key) => key === "clearRect"
-      ? () => { paints++; } : () => {} }),
-  };
-  const context = runFunctions(companySource, ["readField", "drawPerformanceChart"], {
-    window: { devicePixelRatio: 1 }, performanceChartCache: new WeakMap(),
-    selectedClientData: () => ({ recentEventsJson: eventsJson }), readRuntimeEvents: () => [],
-  });
-  const points = [{ at: 1000, fps: 60 }];
-  const series = [{ key: "fps", color: "#236f9f" }];
-  context.drawPerformanceChart(canvas, points, series);
-  context.drawPerformanceChart(canvas, points, series);
-  assert.equal(paints, 1);
-  width = 600;
-  context.drawPerformanceChart(canvas, points, series);
-  assert.equal(paints, 2);
-  eventsJson = '[{"at":1000,"level":"ERROR","name":"新錯誤"}]';
-  context.drawPerformanceChart(canvas, points, series);
-  assert.equal(paints, 3);
-});
 
 test("Firestore compatibility status recognizes the current reply and unlocks without losing pending protection", () => {
   const context = runFunctions(bridgeSource, ["field", "normalizedCodexSupportStatus"], {

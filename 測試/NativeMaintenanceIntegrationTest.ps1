@@ -19,7 +19,11 @@ if ($packageText -notmatch 'Build-NativeHelpers\.ps1' -or $packageText -notmatch
 $build = $packageText.IndexOf("'native-helper\Build-NativeHelpers.ps1'")
 $regression = $packageText.IndexOf("`nTest-GameMaintenanceReleaseSources")
 if ($build -lt 0 -or $regression -lt 0 -or $build -ge $regression) { throw 'Native build must precede release regression' }
-foreach ($required in @('PerformanceTelemetryWorker.exe','RuntimeUtilities.exe','BootstrapAssets.exe',
+# 效能採集已退出正式更新包，仍保留舊版程序交接與獨立工具的測試。
+if (!$packageText.Contains("'PerformanceTelemetry*'") -or !$packageText.Contains("'tools/PresentMon/*'")) {
+    throw '正式更新仍含效能監控元件'
+}
+foreach ($required in @('RuntimeUtilities.exe','BootstrapAssets.exe',
     'NativeRuntimeUtilities.ahk','NativeBootstrapAssets.ahk')) {
     if (-not $packageText.Contains("'" + $required + "'")) {
         throw ('Formal native auxiliary component is missing from package validation: ' + $required)

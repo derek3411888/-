@@ -129,7 +129,7 @@ function Get-GameMaintenancePayloadFiles {
         'RemoteUpdateRestart.ahk', 'RemoteRestartDrain.ahk', '開啟LRMC.ahk',
         'FreshRunState.ahk', 'FreshLaunchIntent.ahk', 'FreshMaintenanceState.ahk',
         'GameMaintenanceNotice.ps1', 'GameInstallDiscovery.ps1',
-        'PerformanceTelemetryWorker.exe', 'RuntimeUtilities.exe', 'BootstrapAssets.exe',
+        'RuntimeUtilities.exe', 'BootstrapAssets.exe',
         'NativeRuntimeUtilities.ahk', 'NativeBootstrapAssets.ahk')
 }
 
@@ -139,6 +139,8 @@ function Get-PayloadZipExcludes {
         '聲骸合成.ahk','CompletionSynthesis.ahk','CompletionSynthesisRuntime.ahk','SynthesisCompletionChild.ahk',
         'SynthesisCountPolicy.ahk','SynthesisMenuRecovery.ahk','SynthesisMenuRuntime.ahk',
         '自動開啟OKWW.ahk','OkwwInstalledLaunch.ahk','OkwwOcrTextMatchers.ahk',
+        # 停用效能監控後，正式更新不再派送採集工具。舊版本升級時仍由啟動器確認原程序已退出。
+        'PerformanceTelemetry*','tools/PresentMon/*',
         'fixtures/*', 'test/*', 'tests/*', '測試/*', 'log/*', '.env', '.env.*',
         '*.log', 'temp*.png', 'ue4crash*.png', 'menu*.png', '*.tmp', '*.new', '*.partial')
 }
@@ -476,8 +478,7 @@ Assert-ZipContains 'payload.zip' @('ScriptRestartHandoff.ahk', 'ScriptRestartWor
 Assert-ZipContains 'payload.zip' @(
     '全自動.ahk', '全自動鋤地.exe', 'RemoteControlFirestore.ahk',
     'RemoteControlSelfHost.ahk', 'InteractiveDesktopGuard.ahk', 'ForegroundBlockerPolicy.ahk',
-    'ScreenRecordingEncoderPolicy.ahk', 'PerformanceTelemetry.ahk', 'SupportLogContext.ahk',
-    'PerformanceTelemetryWorker.ps1', 'tools/PresentMon/LICENSE.txt',
+    'ScreenRecordingEncoderPolicy.ahk', 'SupportLogContext.ahk',
     'SelfHealingPolicy.ahk', 'SelfHostMediaUpload.ps1'
 )
 Assert-ZipExcludes 'payload.zip' (Get-PayloadZipExcludes)

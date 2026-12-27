@@ -135,7 +135,7 @@ test("recording status uses an isolated responsive layout", async () => {
   assert.match(codexBridgeWatchdog, /PSObject\.Properties\['BridgePowerShellPath'\]/);
 });
 
-test("GitHub Pages company mode retains its layout but disables Codex entry and actions", async () => {
+test("GitHub Pages 保留控制功能並移除效能與回報入口", async () => {
   const [html, script, css, bridge, fallback] = await Promise.all([
     readFile(new URL("index.html", companyControlDirectory), "utf8"),
     readFile(new URL("app.js", companyControlDirectory), "utf8"),
@@ -150,38 +150,10 @@ test("GitHub Pages company mode retains its layout but disables Codex entry and 
   const loadedBuild = html.match(/app\.js\?v=([^"']+)/)?.[1] ?? "";
   assert.ok(webBuild, "company WEB_BUILD is missing");
   assert.equal(loadedBuild, webBuild, "company index must cache-bust the exact app build");
-  assert.match(html, /id="btnOpenCodexSupport"/);
-  assert.match(html, /href="web-work-fallback\.html"/);
-  assert.match(html, /id="codexSupportDialog"/);
-  assert.match(html, /id="codexMessagePreset"/);
-  assert.match(html, /option value="CUSTOM"/);
-  assert.match(html, /id="codexCustomMessage"[^>]*maxlength="1000"/);
-  assert.match(html, /id="btnAskCodex"/);
-  assert.match(html, /id="codexLogDeviceSelect"/);
-  assert.match(html, /id="btnCancelCodexSupport"/);
-  assert.match(html, /id="btnRetryCodexSupport"/);
-  assert.match(html, /id="codexStageQueued"/);
-  assert.match(html, /id="codexStageResponse"/);
-  assert.match(html, /id="codexResponseText"/);
-  assert.match(html, /id="codexProgressBanner"/);
-  assert.match(html, /id="codexProgressDeliveryBadge"/);
-  assert.match(html, /id="codexProgressBar"[^>]*max="6"/);
-  assert.match(html, /id="btnOpenCodexProgress"/);
-  assert.match(html, /id="codexDetailAttemptCount"/);
-  assert.match(html, /id="codexDetailError"/);
-  assert.doesNotMatch(html, /chatgpt\.com/i);
-  assert.match(script, /CODEX_SUPPORT_ACTION\s*=\s*"QUEUE_MESSAGE_V1"/);
-  assert.match(script, /CODEX_SUPPORT_MAX_MESSAGE_LENGTH\s*=\s*1000/);
-  assert.match(script, /FIX_SCRIPT:\s*Object\.freeze/);
-  assert.match(script, /DIAGNOSE_ONLY:\s*Object\.freeze/);
-  assert.match(script, /CHECK_CURRENT_STATUS:\s*Object\.freeze/);
-  assert.match(script, /CODEX_SUPPORT_DOC_ID\s*=\s*"__codex_support"/);
-  assert.doesNotMatch(script, /transaction\.set\(supportRef/);
-  assert.match(html, /id="btnOpenCodexSupport"[^>]*\bdisabled\b/);
-  for (const action of ["cancelCodexSupport", "retryCodexSupport", "requestCodexSupport"]) {
-    const block = script.match(new RegExp("async function " + action + "\\(\\)[\\s\\S]*?\\r?\\n}"))?.[0] ?? "";
-    assert.doesNotMatch(block, /window\.location|runTransaction|supportRef|fetch\(/);
-  }
+  assert.doesNotMatch(html + script, /codex|supportRef|performanceTitle|performanceJson|settingsMailEnabled/i);
+  for (const id of ["btnRun","btnPause","btnStop","btnRestart","btnSwitchServer","serverProgressList",
+    "verifiedServer","latestScreenshot","recordingStatusBadge","runtimeEventsBody","historyBody","btnSaveSettings"])
+    assert.ok(html.includes('id="' + id + '"'), id);
   assert.match(bridge, /\$ExpectedAction\s*=\s*'QUEUE_MESSAGE_V1'/);
   assert.match(bridge, /\$LegacyAction\s*=\s*'FIX_SCRIPT'/);
   assert.match(bridge, /\$FixedPrompt\s*=\s*'現在腳本有問題，請你找出問題並修正'/);
@@ -209,19 +181,12 @@ test("GitHub Pages company mode retains its layout but disables Codex entry and 
   assert.match(bridge, /Publish-FirestoreCodexResponse/);
   assert.doesNotMatch(bridge, /\[[^\]]+\]\(if\s*\(/);
   assert.match(script, /startClientListener\(\)/);
-  assert.match(script, /snap\.forEach\(\(s\) => cache\.set\(s\.id, companyView\(s\.data\(\)\)\)\);[\s\S]*syncCodexLogDeviceOptions\(false\)/);
-  assert.match(script, /startCodexSupportListener\(\)/);
-  assert.match(script, /function renderCodexProgressOverview/);
-  assert.match(script, /目前聊天室已辨識到這筆網站回報/);
+  assert.match(script, /cache\.set\(s\.id, companyView\(s\.data\(\)\)\)/);
   assert.match(script, /LEGACY_RECORDING_STATES/);
   assert.match(script, /舊版分段狀態已停用/);
-  assert.match(script, /現在不會再合併或上傳/);
+  assert.match(script, /等待下一次單檔錄影回報/);
   assert.match(css, /@media\s*\(max-width:\s*700px\)/);
-  assert.match(css, /\.support-button\s*\{[^}]*white-space:\s*normal/s);
-  assert.match(css, /\.codex-support-dialog\s*\{/);
-  assert.match(css, /\.codex-progress-list\s*\{/);
-  assert.match(css, /\.codex-progress-banner\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto/s);
-  assert.match(css, /\.codex-request-details\s+dl\s*\{/);
+  assert.doesNotMatch(css, /codex|performance-kpis/);
   assert.match(css, /prefers-reduced-motion:\s*reduce/);
   assert.match(css, /body\.apple-ui/);
   assert.match(html, /class="skip-link"/);

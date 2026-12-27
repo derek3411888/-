@@ -170,6 +170,45 @@ GMU_SelectLauncherWindow(candidates) {
     return selected
 }
 
+; 遊戲退出後可能延遲顯示原本縮到背景的啟動器。只送正常關窗訊息，不強制結束
+; Steam、更新程序或對話框。視窗藏到系統匣也視為已收起，不連點關閉。
+GMU_DismissReturnedLauncher(install,io,timeoutMs := 10000) {
+    if !GM_Value(install,"identityVerified",false) || !GMU_HasKuroUi(install)
+        return "skipped"
+    deadline := io.Now.Call()+timeoutMs, sent := false, goneSince := 0
+    loop {
+        if io.GameClosed.Call() {
+            candidates := io.List.Call()
+            target := GMU_SelectLauncherWindow(candidates)
+            if !IsObject(target) {
+                if !candidates.Length && sent {
+                    if !goneSince
+                        goneSince := io.Now.Call()
+                    if io.Now.Call()-goneSince >= 750
+                        return "closed"
+                } else
+                    goneSince := 0
+            } else {
+                goneSince := 0
+                if !sent && !target.owner && GMU_IsLauncherProcessPath(install,target.path) {
+                    ; 重新查詢 HWND 所屬程序、建立時間和實體路徑，排除 PID 被回收後的其他視窗。
+                    live := io.Inspect.Call(target.hwnd)
+                    if GMU_TargetMatchesLauncher(install,target,live) && live.visible && live.enabled
+                        && !live.owner && io.GameClosed.Call() {
+                        if !io.Close.Call(live)
+                            return "blocked"
+                        sent := true
+                    }
+                }
+            }
+        } else if sent
+            return "blocked"
+        if io.Now.Call() >= deadline
+            return sent ? "still_visible" : "not_found"
+        io.Wait.Call(250)
+    }
+}
+
 GMU_ClickLauncherVerified(install,target,action,hooks) {
     if !GM_Value(install,"identityVerified",false) || !IsObject(GM_Value(action,"button",0)) || !hooks.CanAct.Call(action)
         return false

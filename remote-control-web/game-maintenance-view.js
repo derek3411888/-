@@ -140,8 +140,8 @@ export function attachMaintenanceUI({ card, settingsRoot, onSave }) {
     model = maintenanceViewModel(raw, now, Boolean(data.deviceFresh));
     if (model.skipUpdateDay) {
       heading.textContent = "版本更新日略過";
-      help.textContent = "依官方公告，以台灣時間計算更新日；當天整天不執行並寄信通知。其他日期使用原廠遊戲入口；如仍要求更新／登入，停止並通知。Steam 自行下載不受腳本控制。";
-      warning.textContent = "保留目前任務與伺服器完成清單，不消耗故障重啟次數。寄信失敗會記錄於裝置 Log。";
+      help.textContent = "以台灣時間計算，開啟後會略過官方公告的整個版本更新日。其他日期由 Steam 或庫洛啟動器處理遊戲更新。";
+      warning.textContent = "略過時保留任務和各服進度，不消耗重啟次數。";
     } else {
       heading.textContent = "版本維護與自動更新";
       help.textContent = "此裝置仍使用舊版開服後更新流程；更新裝置程式後才會採用更新日整天略過。重新查詢的設定 ACK 只代表要求已接收，請以公告查詢狀態判斷結果。";

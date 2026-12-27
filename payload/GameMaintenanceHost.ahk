@@ -946,6 +946,42 @@ GMHost_InspectLauncherWindow(hwnd) {
     return result
 }
 
+; 只列出這套安裝的可見啟動器；若多個主窗或模態視窗並存，交給選擇器拒絕。
+GMHost_VisibleLaunchers() {
+    candidates := []
+    for exe in ["launcher.exe","launcher_main.exe"] {
+        for hwnd in WinGetList("ahk_exe " exe) {
+            info := GMHost_InspectLauncherWindow(hwnd)
+            if info.visible && info.identityVerified
+                candidates.Push(info)
+        }
+    }
+    return candidates
+}
+
+GMHost_CloseReturnedWindow(target) {
+    ; 只對目前仍屬於原 PID 的視窗要求關閉，不變更焦點、不關閉背景的其他遊戲。
+    selector := "ahk_id " target.hwnd " ahk_pid " target.pid
+    if !WinExist(selector)
+        return false
+    WinClose(selector)
+    return true
+}
+
+GMHost_DismissAfterGameExit() {
+    global GM_CONTROLLER
+    c := GM_CONTROLLER
+    if !IsObject(c) || !IsObject(GM_Value(c,"gameIdentity",0))
+        return
+    try {
+        ops := {Now:MonotonicTickMs,Wait:RawSleep,GameClosed:(*)=>!ProcessExist("Client-Win64-Shipping.exe"),
+            List:GMHost_VisibleLaunchers,Inspect:GMHost_InspectLauncherWindow,Close:GMHost_CloseReturnedWindow}
+        result := GMU_DismissReturnedLauncher(c.install,ops)
+        WriteLog("遊戲退出後收起庫洛啟動器：" result, (result = "blocked" || result = "still_visible") ? "WARN" : "INFO")
+    } catch as err
+        WriteLog("無法安全關閉庫洛啟動器，保留視窗：" err.Message,"WARN")
+}
+
 GMHost_KuroLayout(install,uiPath := "") {
     filePath := RuntimeFiles_GameMaintenanceDir() "\adapter-acceptance.ini"
     version := FileGetVersion(uiPath != "" ? uiPath : install.launcherPath)
@@ -996,12 +1032,7 @@ GMHost_ReadKuroObservation() {
     c := GM_CONTROLLER, install := c.install, unknown := {phase:"unknown",observedAt:RC_UnixMs()}
     if !GMU_HasKuroUi(install) || !GMHost_LauncherStartReady(install)
         return unknown
-    candidates := []
-    for exe in ["launcher.exe","launcher_main.exe"] {
-        for hwnd in WinGetList("ahk_exe " exe)
-            candidates.Push(GMHost_InspectLauncherWindow(hwnd))
-    }
-    target := GMU_SelectLauncherWindow(candidates)
+    target := GMU_SelectLauncherWindow(GMHost_VisibleLaunchers())
     if !IsObject(target)
         return unknown
     try {

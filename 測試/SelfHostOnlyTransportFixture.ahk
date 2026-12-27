@@ -12,7 +12,31 @@ global testSettingsCalls := 0, testFailSettingsAck := false
 global __RESTART_IN_PROGRESS := false, __NEXTSERVER_RESTART := false, __RESTART_RECOVERY_WAITING := false
 GMTest_Run(TestSelfHostOnly)
 
+TestDirectSettingsFields() {
+    ; 使用正式的 Firestore 型別編碼與解碼，在離線測試中區分 false、缺欄及型別不符。
+    fields := Map(), flags := ""
+    for suffix,spec in RC_DirectOptions() {
+        field := "desired" suffix
+        fields[field] := spec[4]
+        if spec[3] = "bool"
+            flags .= "|" field
+    }
+    valid := RC_ParseDirectOptions(RC_DirectFields(fields,flags))
+    GMTest_Assert(!valid["RecordingEnabled"] && valid["RecordingSimple"],"錄影開關與簡易參數須各自保留")
+    GMTest_Assert(RC_JsonGetBoolean("{}","desiredRecordingEnabled",-1) = -1,"缺值不可當作啟用")
+    fields.Delete("desiredRecordingEnabled")
+    incomplete := RC_DirectFields(fields,flags)
+    for extra in ["",',"desiredRecordingEnabled":{"integerValue":"1"}',',"desiredRecordingEnabled":{"mapValue":{"fields":{"nested":{"booleanValue":true}}}}'] {
+        rejected := false
+        try RC_ParseDirectOptions(incomplete extra)
+        catch as err
+            rejected := InStr(err.Message,"RecordingEnabled")
+        GMTest_Assert(rejected,"缺漏或型別不符必須拒絕整筆設定")
+    }
+}
+
 TestSelfHostOnly() {
+    TestDirectSettingsFields()
     global RC_CFG_PATH, RC_COMMAND_PROCESSING_READY, RCSH_MODE, RCSH_SERVER_URL
     global RCSH_FIRESTORE_FALLBACK_UNTIL, RCSH_HTTP_RETRY_AFTER, testResponse, testFailAck
     global testNestedHeartbeat, testHeartbeatCount, testNestedHttp, testTimeout, testAborts, testFailSettingsAck

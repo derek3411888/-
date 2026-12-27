@@ -4,6 +4,7 @@
 GMTest_Run(TestUpdateAdapters)
 TestUpdateAdapters() {
     TestLauncherModalSelection()
+    TestReturnedLauncher()
     calls := [], allowed := false, persisted := false, observation := {phase:"unknown"}
     install := {provider:"steam",appId:3513350,launchAdapterReady:true,updateAdapterReady:true,identityVerified:true,
         launcherPath:TestRuntime_NewCaseDir("gm-adapter") "\Steam 遊戲庫\steam.exe",fingerprint:"i1"}
@@ -115,6 +116,36 @@ TestUpdateAdapters() {
     }
     steam.steamKuro := false
     GMTest_Assert(!GMU_IsLauncherProcessPath(steam,launcher.path),"舊版 Steam 不猜測相鄰目錄")
+}
+
+TestReturnedLauncher() {
+    ; 只在遊戲退出後收起同套安裝的主窗。模擬晚到、視窗重用和不回應，測試不接觸真實桌面。
+    for provider in ["steam","kuro"] {
+        install := {provider:provider,appId:3513350,steamKuro:true,identityVerified:true,
+            launcherPath:provider="steam" ? "C:\Steam\steam.exe" : "D:\fixture\launcher.exe",
+            gameRoot:"D:\fixture\Wuthering Waves Game"}
+        for scenario in ["delay","stillRunning","other","steam","dialog","reused","ignored","absent","duplicate"] {
+            mode := scenario, tick := 0, sent := 0, current := 0
+            candidate := {hwnd:20,pid:30,started:100,owner:0,visible:true,enabled:true,desktopAvailable:true,identityVerified:true,
+                path:"D:\fixture\3.2.0.3\launcher_main.exe"}
+            if mode = "other"
+                candidate.path := "D:\fixture2\3.2.0.3\launcher_main.exe"
+            if mode = "steam"
+                candidate.path := "C:\Steam\steam.exe"
+            if mode = "dialog"
+                candidate.owner := 11
+            current := candidate.Clone()
+            if mode = "reused"
+                current.started := 101
+            ops := {Now:(*)=>tick, Wait:(ms)=>tick+=ms, GameClosed:(*)=>mode!="stillRunning",
+                List:(*)=>tick < 2500 || mode="absent" || (sent && mode!="ignored") ? []
+                    : mode="duplicate" ? [candidate,{hwnd:21,visible:true,enabled:true,owner:0,identityVerified:true,path:candidate.path}] : [candidate],
+                Inspect:(*)=>current, Close:(*)=>(sent++,true)}
+            result := GMU_DismissReturnedLauncher(install,ops,5000)
+            GMTest_Assert(sent=(mode="delay" || mode="ignored" ? 1 : 0), "關閉範圍錯誤：" provider "/" mode)
+            GMTest_Assert((result="closed")=(mode="delay") && tick<=5250, "收尾判定或上限錯誤：" mode)
+        }
+    }
 }
 
 TestLauncherModalSelection() {

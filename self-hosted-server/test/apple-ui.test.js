@@ -44,9 +44,14 @@ for (const entry of files) {
       assert.equal(panel.attrs["aria-labelledby"], node.attrs.id);
       assert.equal("hidden" in panel.attrs, node.attrs["aria-selected"] !== "true");
     }
-    assert.equal(tree.byId("codexCustomMessage").tag, "textarea");
-    assert.equal(tree.byId("codexSupportDialog").tag, "dialog");
-    assert.ok("hidden" in tree.byId("codexResponseText").attrs);
+    if (entry.name === "central") {
+      assert.equal(tree.byId("codexCustomMessage").tag, "textarea");
+      assert.equal(tree.byId("codexSupportDialog").tag, "dialog");
+      assert.ok("hidden" in tree.byId("codexResponseText").attrs);
+    } else {
+      // 公開版不再載入回報與效能元件，舊入口也不能以隱藏欄位殘留。
+      assert.doesNotMatch(html, /codex|performanceTitle|settingsMailEnabled/i);
+    }
     assert.ok("hidden" in tree.byId("gameMaintenanceCard").attrs);
   });
   test(`${entry.name}: desktop information architecture groups device and navigation in a real sidebar`, () => {
@@ -56,7 +61,7 @@ for (const entry of files) {
     assert.ok(inside(tree.byId(entry.selector), sidebar));
     assert.ok(inside(navigation, sidebar));
     assert.ok(!inside(tree.byId("commandStatus"), sidebar));
-    assert.ok(!inside(tree.byId("codexProgressBanner"), sidebar));
+    if (entry.name === "central") assert.ok(!inside(tree.byId("codexProgressBanner"), sidebar));
     assert.match(css, /\.app-shell\s*\{[^}]*grid-template-columns:\s*248px\s+minmax\(0,\s*1fr\)/s);
   });
   test(`${entry.name}: compact layout, focus visibility and reduced-motion safeguards are explicit`, () => {
@@ -126,7 +131,7 @@ test("central real tab keyboard handler supports vertical navigation without act
 test("theme preserves semantic colors for actual recording and performance runtime classes", () => {
   const source = readFileSync(new URL("../../remote-control-web/app.js", import.meta.url), "utf8");
   const start = source.indexOf("function recordingStateClass(");
-  const fn = source.slice(start, source.indexOf("\nasync function copyPathToClipboard", start));
+  const fn = source.slice(start, source.indexOf("\nfunction renderRecordingStatus", start));
   const context = vm.createContext({ isLegacyRecordingState: () => false });
   vm.runInContext(fn, context);
   for (const entry of files) {
@@ -136,20 +141,24 @@ test("theme preserves semantic colors for actual recording and performance runti
       const rule = new RegExp(`\\.recording-status-badge\\.${runtimeClass}[^{}]*\\{[^}]*color:\\s*var\\(--${token}\\)`, "s");
       assert.match(css, rule, `${entry.name} must style ${state}/${runtimeClass}`);
     }
-    assert.match(css, /\.performance-notice\.error[^{}]*\{[^}]*color:\s*var\(--danger\)/s);
-    assert.match(css, /\.performance-notice\.warning[^{}]*\{[^}]*color:\s*var\(--warn\)/s);
+    if (entry.name === "central") {
+      assert.match(css, /\.performance-notice\.error[^{}]*\{[^}]*color:\s*var\(--danger\)/s);
+      assert.match(css, /\.performance-notice\.warning[^{}]*\{[^}]*color:\s*var\(--warn\)/s);
+    }
   }
 });
 
 test("mobile top chrome removes duplicate branding and keeps refresh next to the device selector", () => {
   const styles = files.map((entry) => readFileSync(new URL(`${entry.base}styles.css`, import.meta.url), "utf8"));
-  assert.equal(styles[0], styles[1], "both control surfaces must use the same responsive rules");
-  const mobile = styles[0].slice(styles[0].indexOf("@media (max-width: 700px)"));
-  assert.match(mobile, /\.sidebar-brand\s*\{\s*display:\s*none/);
-  assert.match(mobile, /\.brand-kicker,\s*\.brand-copy\s*>\s*p\s*\{\s*display:\s*none/);
-  assert.match(mobile, /#refreshButton\s*\{[^}]*grid-column:\s*2[^}]*grid-row:\s*1[^}]*min-height:\s*44px/s);
-  assert.match(mobile, /\.device-bar\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto/s);
-  assert.match(mobile, /\.device-summary\s+strong,\s*#deviceTitle\s*\{[^}]*font-size:\s*12px/s);
-  assert.match(mobile, /\.device-summary\s+span,\s*#deviceSummary\s*\{[^}]*font-size:\s*12px/s);
-  assert.doesNotMatch(mobile, /(?:#deviceSummary|#deviceTitle|#codexSupportStatus|#commandStatus)[^{}]*\{[^}]*display:\s*none/s);
+  // 兩個網站的功能不同，各自驗證窄螢幕導覽，不再要求整份樣式完全相同。
+  for (const style of styles) {
+    const mobile = style.slice(style.indexOf("@media (max-width: 700px)"));
+    assert.match(mobile, /\.sidebar-brand\s*\{\s*display:\s*none/);
+    assert.match(mobile, /\.brand-kicker,\s*\.brand-copy\s*>\s*p\s*\{\s*display:\s*none/);
+    assert.match(mobile, /#refreshButton\s*\{[^}]*grid-column:\s*2[^}]*grid-row:\s*1[^}]*min-height:\s*44px/s);
+    assert.match(mobile, /\.device-bar\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto/s);
+    assert.match(mobile, /\.device-summary\s+strong,\s*#deviceTitle\s*\{[^}]*font-size:\s*12px/s);
+    assert.match(mobile, /\.device-summary\s+span,\s*#deviceSummary\s*\{[^}]*font-size:\s*12px/s);
+    assert.doesNotMatch(mobile, /(?:#deviceSummary|#deviceTitle|#codexSupportStatus|#commandStatus)[^{}]*\{[^}]*display:\s*none/s);
+  }
 });

@@ -61,7 +61,6 @@ global __RESTART_RECOVERY_RECORDING_STOPPED := false
 SetStoreCapsLockMode(false)
 #Include ForegroundBlockerPolicy.ahk
 #Include ScreenRecordingEncoderPolicy.ahk
-#Include PerformanceTelemetry.ahk
 #Include SupportLogContext.ahk
 #Include RewardMonitorIncidentPolicy.ahk
 #Include RemoteControlFirestore.ahk
@@ -102,6 +101,7 @@ global __REWARD_MONITOR_COMPLETION_PENDING := false
 global MAIL_NOTIFY_ENABLED := 1
 global MAIL_SECTION := "mail_notify"
 global SCREEN_RECORDING_ENABLED := 0
+global __DIRECT_RECORDING_FAILURE_AT := 0
 global SCREEN_RECORDING_SECTION := "screen_recording"
 global SCREEN_RECORDING_ENGINE := "ffmpeg"
 global SCREEN_RECORDING_FFMPEG_EXE := ""
@@ -157,8 +157,8 @@ global WUTHERING_STARTUP_WAIT_SEC := 45
 global WUTHERING_UPDATE_RECOVERY_WAIT_SEC := 300
 global WUTHERING_NO_WINDOW_TOLERANCE := 3
 global WUTHERING_NO_WINDOW_RESTART_SEC := 180
-global PAYLOAD_BUILD_VERSION := "5.49"
-global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.63"
+global PAYLOAD_BUILD_VERSION := "5.50"
+global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.64"
 global LAST_INPUT_ACTIVATION_FAILURE_CODE := ""
 global LAST_INPUT_ACTIVATION_FAILURE_DETAIL := ""
 global SERVER_SCHEDULE_ENABLED := false
@@ -1051,7 +1051,7 @@ RestoreWutheringAudioOnExit(exitReason, exitCode) {
     global __RESTART_IN_PROGRESS, __NEXTSERVER_RESTART, __RESTART_HANDOFF_LAUNCHED, TOOLTIP_SLOT
     global CLEANUP_RECORDINGS_ONLY
     if CLEANUP_RECORDINGS_ONLY {
-        WriteLog("錄影清理模式退出：略過遊戲聲音、錄影程序、效能採集與遠端控制收尾")
+        WriteLog("錄影清理模式退出：略過遊戲聲音、錄影程序與遠端控制收尾")
         return
     }
     ; Only our explicit ExitApp may hand over. Manual replacement, reload or
@@ -1068,7 +1068,6 @@ RestoreWutheringAudioOnExit(exitReason, exitCode) {
     try ToolTip(, , , TOOLTIP_SLOT)
     try GM_Shutdown(exitReason)
     try StopRuntimeDiagnostics()
-    try PerformanceTelemetry_Stop()
     try SetTimer(ScreenRecordingMaintenanceTick, 0)
     cleanFinalExit := IsCleanFinalScriptExit(exitReason)
     try RC_Shutdown(cleanFinalExit)
@@ -1881,6 +1880,8 @@ OnRemoteControlSettingsChanged(settings) {
     global MAIL_NOTIFY_ENABLED, MAX_RESTART_COUNT, REMOTE_SETTINGS_RUNTIME_READY
     global RUNTIME_DIAGNOSTICS_ENABLED, RUNTIME_DIAGNOSTICS_INTERVAL_SEC
     global RUNTIME_DIAGNOSTICS_ERROR_KEEP_COUNT
+    global SERVER_SWITCH_POINT_X, SERVER_SWITCH_POINT_Y, RC_DISPLAY_NAME, RC_DEVICE_ALIAS
+    global SCREEN_RECORDING_FFMPEG_EXE, __SCREEN_RECORDING_ACTIVE, __MAIL_SETUP
 
     if !IsObject(settings)
         return { code: "INVALID_SETTINGS", detail: "遠端設定資料格式錯誤", applied: false }
@@ -1914,8 +1915,12 @@ OnRemoteControlSettingsChanged(settings) {
     }
     canonicalServerList := RemoteSettingsJoinServerList(serverItems)
 
-    mailEnabled := settings.mailNotifyEnabled ? 1 : 0
-    if mailEnabled {
+    ; 直連網頁不得變更郵件。本機正在編輯時拒絕遠端覆蓋，待本機關閉後再送新版。
+    direct := settings.HasOwnProp("directOptions")
+    if direct && IsObject(__MAIL_SETUP) && !__MAIL_SETUP.done
+        return {code:"BUSY",detail:"電腦正在編輯設定，關閉設定視窗後再儲存",applied:false}
+    mailEnabled := direct ? MAIL_NOTIFY_ENABLED : (settings.mailNotifyEnabled ? 1 : 0)
+    if !direct && mailEnabled {
         mailReady := RemoteSettingsMailConfigReady()
         if !mailReady.ok
             return { code: "MAIL_NOT_CONFIGURED", detail: mailReady.detail, applied: false }
@@ -1953,6 +1958,8 @@ OnRemoteControlSettingsChanged(settings) {
     serverChanged := (oldServerEnabled != serverEnabled || oldServerList != canonicalServerList)
     oldLiveQualityProfile := RCSH_NormalizeLiveQualityProfile(
         IniReadSafe(CFG_FILE, "self_hosted", "live_quality_profile", "balanced"))
+    if direct
+        liveQualityProfile := oldLiveQualityProfile
     liveQualityChanged := oldLiveQualityProfile != liveQualityProfile
 
     nextIndex := 1
@@ -1984,20 +1991,53 @@ OnRemoteControlSettingsChanged(settings) {
         liveQualityProfile: liveQualityProfile
     }
     values.maintenance := maintenanceSettings
+    recordingChanged := false
+    if direct {
+        opts := settings.directOptions, prior := RC_ReadDirectOptions()
+        ; 只用型別／範圍均通過的選項組裝錄影命令，不從 Firestore 取得命令列。
+        ; 簡易模式關閉時保留本機的 FFmpeg 參數，不因改裝置名稱而重建編碼器。
+        if opts["DisplayName"] = ""
+            opts["DisplayName"] := RC_BuildFriendlyDisplayName(opts["DeviceAlias"])
+        for suffix,value in opts {
+            if InStr(suffix,"Recording") = 1 && value != prior[suffix]
+                recordingChanged := true
+        }
+        if opts["RecordingSimple"] && (!prior["RecordingSimple"] || opts["RecordingFps"] != prior["RecordingFps"]
+            || opts["RecordingQuality"] != prior["RecordingQuality"] || opts["RecordingCrf"] != prior["RecordingCrf"]) {
+            values.recordingArgs := BuildScreenRecordingFfmpegArgsBySimple(opts["RecordingQuality"],
+                opts["RecordingFps"],opts["RecordingCrf"],SCREEN_RECORDING_FFMPEG_EXE)
+            if values.recordingArgs = ""
+                return {code:"INVALID_RECORDING",detail:"無法使用本機編碼器產生錄影參數",applied:false}
+        }
+        values.directOptions := opts
+        values.serverChanged := serverChanged
+    }
     commit := RemoteSettingsCommitConfig(values)
     if !commit.ok
         return { code: "CONFIG_WRITE_FAILED", detail: commit.detail, applied: false }
+    if direct {
+        SERVER_SWITCH_POINT_X := opts["ServerSwitchX"], SERVER_SWITCH_POINT_Y := opts["ServerSwitchY"]
+        RC_DEVICE_ALIAS := opts["DeviceAlias"], RC_DISPLAY_NAME := opts["DisplayName"]
+        ; 不切斷已在寫入的 MKV。線上調整於下一次錄影採用，離線預存則在本輪啟動前載入。
+        if recordingChanged && !REMOTE_SETTINGS_RUNTIME_READY && !__SCREEN_RECORDING_ACTIVE
+            LoadScreenRecordingEnabled()
+    }
     if REMOTE_SETTINGS_RUNTIME_READY
         try GM_RequestNoticeRefresh()
 
     MAIL_NOTIFY_ENABLED := mailEnabled
     MAX_RESTART_COUNT := maxRestartCount
+    ; 改裝置名稱、排程或錄影時不重啟診斷計時器，避免重設截圖節流。
+    diagnosticsChanged := RUNTIME_DIAGNOSTICS_ENABLED != diagnosticsEnabled
+        || RUNTIME_DIAGNOSTICS_INTERVAL_SEC != diagnosticsInterval || RUNTIME_DIAGNOSTICS_ERROR_KEEP_COUNT != diagnosticsKeep
     RUNTIME_DIAGNOSTICS_ENABLED := diagnosticsEnabled
     RUNTIME_DIAGNOSTICS_INTERVAL_SEC := diagnosticsInterval
     RUNTIME_DIAGNOSTICS_ERROR_KEEP_COUNT := diagnosticsKeep
     if REMOTE_SETTINGS_RUNTIME_READY {
-        LoadRuntimeDiagnosticsSettings()
-        StartRuntimeDiagnostics()
+        if diagnosticsChanged {
+            LoadRuntimeDiagnosticsSettings()
+            StartRuntimeDiagnostics()
+        }
         if liveQualityChanged
             RCSH_StopLivePreview("remote quality setting changed")
     }
@@ -2021,6 +2061,8 @@ OnRemoteControlSettingsChanged(settings) {
             applied: true
         }
     }
+    if recordingChanged && (REMOTE_SETTINGS_RUNTIME_READY || __SCREEN_RECORDING_ACTIVE)
+        return {code:"SAVED_NEXT_RUN", detail:"設定已儲存，錄影參數於下次啟動生效，不中斷目前錄影", applied:true}
     return { code: "APPLIED", detail: "遠端設定已驗證並套用", applied: true }
 }
 
@@ -2075,13 +2117,31 @@ RemoteSettingsCommitConfig(values) {
         FileCopy(CFG_FILE, tempPath, 1)
         IniWrite(values.serverScheduleEnabled, tempPath, "server_schedule", "enabled")
         IniWrite(values.serverScheduleList, tempPath, "server_schedule", "list")
-        IniWrite(values.serverScheduleIndex, tempPath, "server_schedule", "current_index")
-        IniWrite(values.mailNotifyEnabled, tempPath, "mail_notify", "send_enabled")
+        direct := values.HasOwnProp("directOptions")
+        if !direct || values.serverChanged
+            IniWrite(values.serverScheduleIndex, tempPath, "server_schedule", "current_index")
+        if !direct
+            IniWrite(values.mailNotifyEnabled, tempPath, "mail_notify", "send_enabled")
+        if direct {
+            ; 先逐欄回讀同一份暫存檔再替換，任何錯誤都不可留下半套設定。
+            for suffix,spec in RC_DirectOptions() {
+                value := values.directOptions[suffix]
+                IniWrite(value,tempPath,spec[1],spec[2])
+                if IniRead(tempPath,spec[1],spec[2],"!missing") !== String(value)
+                    throw Error("設定回讀不符：" suffix)
+            }
+            if values.HasOwnProp("recordingArgs") {
+                IniWrite(values.recordingArgs,tempPath,"screen_recording","ffmpeg_args")
+                if IniRead(tempPath,"screen_recording","ffmpeg_args","") !== values.recordingArgs
+                    throw Error("錄影參數回讀不符")
+            }
+        }
         IniWrite(values.runtimeDiagnosticsEnabled, tempPath, "runtime_diagnostics", "enabled")
         IniWrite(values.runtimeDiagnosticsIntervalSec, tempPath, "runtime_diagnostics", "snapshot_interval_sec")
         IniWrite(values.runtimeDiagnosticsErrorKeepCount, tempPath, "runtime_diagnostics", "error_keep_count")
         IniWrite(values.maxRestartCount, tempPath, "restart_tracking", "max_restart_count")
-        IniWrite(values.liveQualityProfile, tempPath, "self_hosted", "live_quality_profile")
+        if !direct
+            IniWrite(values.liveQualityProfile, tempPath, "self_hosted", "live_quality_profile")
         IniWrite(values.revision, tempPath, "remote_control", "applied_settings_revision")
         GM_WriteMaintenanceSettings(tempPath,values.maintenance)
 
@@ -2092,7 +2152,7 @@ RemoteSettingsCommitConfig(values) {
         if (ToIntRange(IniReadSafe(tempPath, "restart_tracking", "max_restart_count", "0"), 0, 0, 50)
             != values.maxRestartCount)
             throw Error("暫存設定的最大重啟次數驗證失敗")
-        if (RCSH_NormalizeLiveQualityProfile(
+        if !direct && (RCSH_NormalizeLiveQualityProfile(
             IniReadSafe(tempPath, "self_hosted", "live_quality_profile", "")) != values.liveQualityProfile)
             throw Error("暫存設定的直播畫質驗證失敗")
 
@@ -2335,14 +2395,11 @@ if (EnvGet("WUTHERING_RESTART_REQUEST") != "") {
     }
 }
 if CLEANUP_RECORDINGS_ONLY {
-    WriteLog("錄影清理模式完成，不啟動遊戲、LRMCAI、效能採集或遠端控制")
+    WriteLog("錄影清理模式完成，不啟動遊戲、LRMCAI或遠端控制")
     ExitApp
 }
 WriteLog("OCR 模型設定=" RapidOcr.DescribeDefaultModels())
-if PerformanceTelemetry_Start(CFG_FILE)
-    WriteLog("效能分析採集器已在低優先權背景程序啟動（本機 2 秒取樣、自架端分鐘彙整）")
-else
-    WriteLog("效能分析採集器未能啟動；不影響鋤地、錄影或遠端控制", "WARN")
+
 ; 正式版啟動時直接連往 GitHub Pages 所用的 Firestore，保留既有自架設定供回復。
 ; 僅影響新程序，仍尊重 remote_control.enabled 與原裝置的命令進度。
 RCSH_TRANSPORT := "firestore"
@@ -2757,6 +2814,10 @@ ShowTip("🟢 已啟動 LRMC 管理腳本", 3000)
 WriteLog("主流程已進入收尾監測；保留重啟計數與自動修復紀錄")
 WriteStep("主流程完成", "已進入監測；重啟保護已保留")
 StartPendingServerSwitchCompletionMonitor()
+; 一進入監測就排一次遊戲畫面，避免啟動時尚在登入，必須再等整個診斷間隔。
+; 採獨立的一次性計時器，不覆寫定時快照的週期，停用及每分鐘節流仍由擷取端檢查。
+if REMOTE_CONTROL_ACTIVE && __RUNTIME_DIAGNOSTICS_ACTIVE && RCSH_TRANSPORT = "firestore"
+    SetTimer(() => CaptureRuntimeSnapshot("進入遊戲", false), -3000)
 
 WriteLog("全自動流程完成，進入收尾監測（等待電台一鍵領取達標）")
 WriteStep("收尾監測", "等待電台一鍵領取條件")
@@ -5866,7 +5927,6 @@ RequestRestart(reason, level := "ERROR", resumeLrmc := false, reasonCode := "UNS
     detail := "code=" reasonCode " | stage=" stage " | recovery=" LAST_RESTART_RECOVERY
     detail .= " | lrmc=" LAST_RESTART_LRMC_STATE " | processes=" LAST_RESTART_PROCESS_SNAPSHOT
     detail .= " | reason=" reason
-    try PerformanceTelemetry_MarkIncident(reasonCode, stage, detail)
     WriteStep("重啟請求", detail, level)
 
 
@@ -6402,9 +6462,6 @@ ConfirmRewardMonitorGameProcessExit(&sampleDetail := "") {
 
 BuildRewardMonitorGameExitEvidence(logPath, sampleDetail) {
     evidence := "absence=" sampleDetail
-    performance := PerformanceTelemetry_CurrentIncidentSummary()
-    if (performance != "")
-        evidence .= " | " performance
 
     recent := SupportLog_ReadRecentFile(logPath, 1600, 24576, 8)
     if recent.available {
@@ -7355,6 +7412,8 @@ ShutdownGameLrmcOkww(relaunchForNextServer := false, stopTypeCode := "UNKNOWN", 
 
     CloseManagedAhkForSelfHealing("開啟LRMC\.ahk")
 
+    ; 正常結束、使用者停止、切服與網頁重啟都經過此處，必須在通知及交接前完成關窗。
+    GMHost_DismissAfterGameExit()
     if MAIL_NOTIFY_ENABLED {
         mailResult := SendShutdownNotifyMail(stopType)
         if mailResult.ok
@@ -8400,10 +8459,10 @@ ShowCombinedConfigSetupGui(cfgPath, section, state, reason := "") {
     g.AddText("x+15 w95", "錯誤圖保留")
     edRuntimeDiagnosticsKeepCount := g.AddEdit("x+5 w60", state.runtimeDiagnosticsErrorKeepCount)
     g.AddText("x+5 w30", "張")
-    cbRuntimeVideoPreviewEnabled := g.AddCheckbox("xs y+8 w440", "舊 Firestore 短影片已停用（自架直播由新網站按需啟動）")
+    cbRuntimeVideoPreviewEnabled := g.AddCheckbox("xs y+8 w440", "雲端短影片已停用")
     cbRuntimeVideoPreviewEnabled.Value := 0
     cbRuntimeVideoPreviewEnabled.Enabled := false
-    txtRuntimeDiagnosticsHint := g.AddText("xs y+5 w440 c666666 h66", "Firestore 舊頁只顯示最新截圖與事件；自架網站另提供按需直播，不保存正式影片。本機圖片集中在程式資料夾的『診斷快照』，單一 MKV 直接保留在錄影輸出資料夾。")
+    txtRuntimeDiagnosticsHint := g.AddText("xs y+5 w440 c666666 h66", "網頁只顯示通過驗證並裁去 UID 區域的鳴潮畫面。完整桌面診斷圖僅存於本機的「診斷快照」，單一 MKV 保留在指定位置。")
 
     tabs.UseTab(4)
     g.AddText("Section w1010", "【目前有效設定】")
@@ -8903,6 +8962,10 @@ OnCombinedSetupSave(*) {
     RUNTIME_DIAGNOSTICS_VIDEO_PREVIEW_ENABLED := runtimeDiagnosticsVideoPreviewEnabledVal
     StartRuntimeDiagnostics()
 
+    ; 本機更改別名後，下一次心跳也必須顯示剛保存的名稱。
+    global RC_DEVICE_ALIAS, RC_DISPLAY_NAME
+    RC_DEVICE_ALIAS := remoteDeviceAliasVal
+    RC_DISPLAY_NAME := remoteDisplayNameVal != "" ? remoteDisplayNameVal : RC_BuildFriendlyDisplayName(remoteDeviceAliasVal)
     __MAIL_SETUP.saved := true
     __MAIL_SETUP.done := true
     st.gui.Destroy()
@@ -9472,6 +9535,8 @@ StartRuntimeDiagnostics() {
     try RuntimeFiles_PruneDiagnosticImages(RUNTIME_DIAGNOSTICS_ERROR_KEEP_COUNT)
 
     if !RUNTIME_DIAGNOSTICS_ENABLED {
+        if REMOTE_CONTROL_ACTIVE && RCSH_TRANSPORT = "firestore"
+            try RC_DeleteRuntimeSnapshot()
         WriteLog("即時診斷已停用 | 圖片資料夾=" diagDir " | 舊圖搬移=" migrated " | 過期暫存清理=" staleTempDeleted)
         return false
     }
@@ -9526,6 +9591,107 @@ PruneRuntimeDiagnosticScreenshots(keepCount) {
     return RuntimeFiles_PruneDiagnosticImages(keepCount)
 }
 
+; 網頁只能看同一個已驗證的遊戲客戶區。使用視窗本身繪製的 DIB，不取螢幕座標，
+; 不送按鍵、不還原最小化視窗。PrintWindow 失敗時不可改用桌面或本機診斷圖。
+CaptureVerifiedGameClient(hwnd) {
+    WinGetClientPos(,,&width,&height,"ahk_id " hwnd)
+    if width < 500 || height < 280 || width*height > 33554432 || DllCall("IsIconic","ptr",hwnd)
+        return 0
+    dc := DllCall("gdi32\CreateCompatibleDC","ptr",0,"ptr")
+    if !dc
+        return 0
+    bitmap := 0, previous := 0
+    try {
+        info := Buffer(40,0)
+        NumPut("uint",40,"int",width,"int",-height,"ushort",1,"ushort",32,info)
+        bitmap := DllCall("gdi32\CreateDIBSection","ptr",dc,"ptr",info.Ptr,"uint",0,
+            "ptr*",&bits:=0,"ptr",0,"uint",0,"ptr")
+        if !bitmap
+            return 0
+        previous := DllCall("gdi32\SelectObject","ptr",dc,"ptr",bitmap,"ptr")
+        if !previous || !DllCall("user32\PrintWindow","ptr",hwnd,"ptr",dc,"uint",3)
+            return 0
+        DllCall("gdi32\SelectObject","ptr",dc,"ptr",previous), previous := 0
+        ; PrintWindow 寫入的是不透明的 RGB；DIB 的第四個位元組可能是 0。
+        ; 使用 GDI+ 的 HBITMAP 轉換忽略未定義的透明度，避免整張圖變成透明黑。
+        if DllCall("gdiplus\GdipCreateBitmapFromHBITMAP","ptr",bitmap,"ptr",0,"ptr*",&rgb:=0) || !rgb
+            return 0
+        try return ImagePut.BitmapToBuffer(rgb)
+        finally DllCall("gdiplus\GdipDisposeImage","ptr",rgb)
+    } finally {
+        if previous
+            DllCall("gdi32\SelectObject","ptr",dc,"ptr",previous)
+        if bitmap
+            DllCall("gdi32\DeleteObject","ptr",bitmap)
+        DllCall("gdi32\DeleteDC","ptr",dc)
+    }
+}
+
+GamePreviewCrop(frame) {
+    ; 先移除含固定 UID 的整個底部區帶，才允許縮圖或編碼。只傳切下來的新圖。
+    return frame.Crop(0,0,frame.width,Floor(frame.height*0.85))
+}
+
+GamePreviewSafeText(blocks) {
+    ; 無辨識結果也略過，不能把 OCR 失敗當作不含個資。
+    if !(blocks is Array) || !blocks.Length
+        return false
+    ; 個人資料、帳號或複製 UID 等畫面可能在其他位置顯示識別碼，整張略過。
+    combined := ""
+    for block in blocks {
+        text := RegExReplace(block.text,"\s+","")
+        combined .= text
+        if RegExMatch(text,"i)UID|[0-9]{7,}|[點点][擊击](連接|连接)|密[碼码]|驗證碼|验证码|登[入錄录]|@")
+            return false
+    }
+    ; UID 和數字可能分屬相鄰的辨識框，合併後再檢查一次。
+    return combined != "" && !RegExMatch(combined,"i)UID|[0-9]{7,}")
+}
+
+PublishVerifiedGamePreview() {
+    global GM_CONTROLLER, RUN_ID, __RUNTIME_DIAGNOSTICS_ACTIVE, REMOTE_CONTROL_ACTIVE
+    global RUNTIME_DIAGNOSTICS_MAX_WIDTH, RUNTIME_DIAGNOSTICS_JPEG_QUALITY
+    global __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK, __RESTART_IN_PROGRESS, REMOTE_STOP_IN_PROGRESS
+    if !REMOTE_CONTROL_ACTIVE || !__RUNTIME_DIAGNOSTICS_ACTIVE || !IsObject(GM_CONTROLLER)
+        || GM_CONTROLLER.state.phase != "READY" || __RESTART_IN_PROGRESS || REMOTE_STOP_IN_PROGRESS
+        return false
+    hwnd := GMHost_GetManagedGameHwnd()
+    if !hwnd || !GetInteractiveDesktopState().ok
+        return false
+    identity := GMHost_GameIdentityKey(hwnd)
+    if !identity
+        return false
+    frame := CaptureVerifiedGameClient(hwnd)
+    if !IsObject(frame) || GMHost_GameIdentityKey(hwnd) != identity
+        return false
+
+    ; 只接受有遊戲 HUD 的畫面，排除黑畫面、登入、讀取以及大部分選單。
+    normalized := frame.width = 1280 && frame.height = 720 ? frame
+        : ImagePutBuffer({Buffer:frame,scale:[1280,720]})
+    hud := normalized.Crop(780,580,500,140)
+    if !IsValidImagePutSearchHit(hud.ImageSearch(A_ScriptDir "\icon_main.png",100),hud)
+        return false
+    safe := GamePreviewCrop(frame)
+    png := ImagePutEncodedBuffer({Buffer:safe},"png")
+    if !IsObject(GM_CONTROLLER.ocrEngine)
+        GM_CONTROLLER.ocrEngine := RapidOcr()
+    if !GamePreviewSafeText(GM_CONTROLLER.ocrEngine.ocr_from_binary(png,png.Size,0,true))
+        return false
+    for width in [Min(safe.width,RUNTIME_DIAGNOSTICS_MAX_WIDTH,640),400] {
+        height := Round(safe.height*width/safe.width)
+        jpeg := ImagePutBase64({Buffer:safe,scale:[width,height]},"jpg",
+            A_Index=1 ? RUNTIME_DIAGNOSTICS_JPEG_QUALITY : 30)
+        if StrLen(jpeg) > 130000
+            continue
+        if !__RUNTIME_DIAGNOSTICS_ACTIVE || GMHost_GameIdentityKey(hwnd) != identity
+            || GM_CONTROLLER.state.phase != "READY" || __RESTART_IN_PROGRESS || REMOTE_STOP_IN_PROGRESS
+            return false
+        __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK := MonotonicTickMs()
+        return RC_PublishRuntimeSnapshot("data:image/jpeg;base64," jpeg,RC_UnixMs(),"",width,height,"INFO",RUN_ID)
+    }
+    return false
+}
+
 CaptureRuntimeSnapshot(reason := "定時快照", preserveErrorCopy := false) {
     global __RUNTIME_DIAGNOSTICS_ACTIVE, __RUNTIME_SNAPSHOT_BUSY
     global __RUNTIME_LAST_ERROR_SNAPSHOT_TICK, RUNTIME_DIAGNOSTICS_ERROR_KEEP_COUNT
@@ -9565,27 +9731,9 @@ CaptureRuntimeSnapshot(reason := "定時快照", preserveErrorCopy := false) {
         ; 避免錯誤連發時消耗免費寫入與對外流量額度。
         canPublishRemote := (__RUNTIME_LAST_REMOTE_SNAPSHOT_TICK <= 0
             || MonotonicTickMs() - __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK >= 60000)
-        if (REMOTE_CONTROL_ACTIVE && canPublishRemote && RCSH_TRANSPORT != "firestore") {
-            __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK := MonotonicTickMs()
-            base64 := ImagePutBase64(latestPath)
-            dataUri := "data:image/jpeg;base64," base64
-            ; 截圖寫入獨立 media 文件，不會再膨脹命令／心跳控制文件。
-            ; 免費流量護欄：較大的 640px 圖先縮成 400px；若結果仍超過
-            ; RemoteControl 的 140,000 字元硬上限，該張會直接略過不上傳。
-            if (StrLen(dataUri) > 125000) {
-                retryPath := diagDir "\latest_retry_" A_TickCount ".tmp.jpg"
-                retryWidth := Min(A_ScreenWidth, 400)
-                retryHeight := Max(1, Round(A_ScreenHeight * retryWidth / Max(1, A_ScreenWidth)))
-                ImagePutFile({Screenshot: [0, 0, A_ScreenWidth, A_ScreenHeight], scale: [retryWidth, ""]},
-                    retryPath, 30)
-                FileMove(retryPath, latestPath, 1)
-                targetWidth := retryWidth
-                targetHeight := retryHeight
-                dataUri := "data:image/jpeg;base64," ImagePutBase64(latestPath)
-            }
-            RC_PublishRuntimeSnapshot(dataUri, RC_UnixMs(), SubStr(reason, 1, 180),
-                targetWidth, targetHeight, preserveErrorCopy ? "ERROR" : "INFO")
-        }
+        ; 桌面診斷圖只保留在本機；網頁不會讀取或轉送 latest.jpg。
+        if REMOTE_CONTROL_ACTIVE && canPublishRemote && RCSH_TRANSPORT = "firestore"
+            PublishVerifiedGamePreview()
         return true
     } catch as e {
         ; 這裡不能使用 WARN，否則截圖失敗會再次排程錯誤截圖。
@@ -9594,7 +9742,7 @@ CaptureRuntimeSnapshot(reason := "定時快照", preserveErrorCopy := false) {
     } finally {
         __RUNTIME_SNAPSHOT_BUSY := false
         try FileDelete(tempPath)
-        try FileDelete(retryPath)
+
     }
 }
 
@@ -9720,7 +9868,10 @@ TryStartScreenRecording(reason := "") {
         return true
     }
 
-    WriteLog("FFmpeg 錄影啟動失敗（已移除 Alt+F9 錄影功能）", "WARN")
+    ; 輸出目錄不可寫時尚無工作階段檔，另外記下本次失敗，避免網頁誤顯示上次成功。
+    global __DIRECT_RECORDING_FAILURE_AT
+    __DIRECT_RECORDING_FAILURE_AT := RC_UnixMs()
+    WriteLog("FFmpeg 錄影啟動失敗，請檢查本機編碼器及輸出位置", "WARN")
     return false
 }
 
@@ -10398,7 +10549,6 @@ StartFfmpegScreenRecording(&outPath, &pid, &sessionDir) {
     args := RegExReplace(args, "i)\s+-f\s+matroska\s*$", "")
 
     cmd := '"' ffmpegExe '" ' args
-    cmd .= PerformanceTelemetry_FfmpegProgressArgs("recording")
     cmd .= ' -metadata comment="' SCREEN_RECORDING_OWNER_MARKER '"'
     cmd .= ' -f matroska "' outPath '"'
     try {

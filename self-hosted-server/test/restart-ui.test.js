@@ -46,6 +46,34 @@ function companyHarness(overrides = {}) {
     setStored: (patch) => { stored = { ...stored, ...patch }; } };
 }
 
+test("直連二版的六種命令都帶有當次執行識別，切服及完成需比對順序與名稱", async () => {
+  const raw={uid:"PC",status:"RUN",directControlVersion:2,directSession:"start-1",directCursor:151,payloadVersion:"5.50",
+    directInfo:{remoteRestartSupported:true,remoteRestartVersion:"5.50",serverScheduleEnabled:true,schemaVersion:8,
+      serverProgressSchemaVersion:1,serverScheduleJson:'["HMT(HK,MO,TW)","Asia"]',currentServerIndex:1,currentServer:"HMT(HK,MO,TW)"}};
+  for(const state of ["PAUSE","RUN","STOP","RESTART_UPDATE","SWITCH_SERVER","COMPLETE_SERVER"]){
+    const h=companyHarness({...raw,status:state==="RUN"?"PAUSE":"RUN"});
+    const view=bridge.companyView({...raw,status:state==="RUN"?"PAUSE":"RUN",lastHeartbeat:Date.now()});
+    h.context.selectedClientData=()=>view;
+    h.context.toBoolean=Boolean;
+    vm.runInContext(functions(companySource,["readServerSchedule","readServerProgress","assertFirestoreControlWritable"]),h.context);
+    await h.context.sendCommand(state,{serverIndex:2,serverName:"Asia"});
+    const patch=h.writes[0];
+    assert.equal(h.writes.length,1,state + JSON.stringify(h.messages));
+    assert.equal(patch.directCommandSession,"start-1");
+    assert.equal(patch.directCommandNonce,152);
+    assert.equal(patch.desiredState,state);
+    if(state.endsWith("_SERVER")) {
+      assert.equal(patch.requestedServerIndex,2);
+      assert.equal(patch.requestedServerName,"Asia");
+    }
+  }
+  // 交易開始到提交期間若接收腳本已重建，不把先前畫面上的命令送給新程序。
+  const stale=companyHarness({...raw,directSession:"start-2"});
+  stale.context.selectedClientData=()=>bridge.companyView({...raw,lastHeartbeat:Date.now()});
+  await stale.send("PAUSE");
+  assert.equal(stale.writes.length,0);
+});
+
 test("Firebase 直連忽略舊橋接與舊命令，游標只用於配置新序號", async () => {
   // 重現舊橋接離線、本機已處理到 151、Firebase 停在 147 的切換情境。
   const raw = { uid: "PC", directControlVersion: 1, directCursor: 151, status: "RUN", lastHeartbeat: Date.now(),
