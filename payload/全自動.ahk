@@ -157,8 +157,8 @@ global WUTHERING_STARTUP_WAIT_SEC := 45
 global WUTHERING_UPDATE_RECOVERY_WAIT_SEC := 300
 global WUTHERING_NO_WINDOW_TOLERANCE := 3
 global WUTHERING_NO_WINDOW_RESTART_SEC := 180
-global PAYLOAD_BUILD_VERSION := "5.51"
-global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.65"
+global PAYLOAD_BUILD_VERSION := "5.52"
+global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.66"
 global LAST_INPUT_ACTIVATION_FAILURE_CODE := ""
 global LAST_INPUT_ACTIVATION_FAILURE_DETAIL := ""
 global SERVER_SCHEDULE_ENABLED := false
@@ -4304,6 +4304,9 @@ DetectWutheringAndExit(&loginDetected := false) {
     ; 排程登入看到完整的連接按鈕就立刻選服。載入初期的相似圖示不能蓋過下一幀的登入頁。
     needsServer := CURRENT_SERVER_TARGET != ""
     nextReadyCheck := 0
+    ; 區服排程必須先取得登入證據。120 秒只計算同一遊戲視窗完全沒有登入、
+    ; 帳號彈窗或更新訊號的時間，避免把載入時間計成已進入遊戲。
+    noLoginSince := 0
     earlyExitDeadline := MonotonicTickMs() + 30000
 
     deadline := MonotonicTickMs() + 1800000   ; 1800 秒（30 分鐘）
@@ -4328,6 +4331,7 @@ DetectWutheringAndExit(&loginDetected := false) {
             hwnd := 0
         }
         if !hwnd {
+            noLoginSince := 0
             positionCandidateHwnd := 0
             positionStableHits := 0
             positionDeadlineTick := 0
@@ -4353,6 +4357,7 @@ DetectWutheringAndExit(&loginDetected := false) {
         if (hwnd = positionCandidateHwnd) {
             positionStableHits += 1
         } else {
+            noLoginSince := 0
             positionCandidateHwnd := hwnd
             positionStableHits := 1
             positionDeadlineTick := MonotonicTickMs() + 20000
@@ -4398,6 +4403,7 @@ DetectWutheringAndExit(&loginDetected := false) {
         ; Owned KURO dialog is absent from main PrintWindow (which can also stall).
         ; Its visible OCR rejects maintenance/credentials and rechecks the day gate.
         if HandleWutheringAccountLogin(hwnd,[],0,0,MonotonicTickMs(),&accountLoginIo) {
+            noLoginSince := 0
             Sleep 900
             continue
         }
@@ -4411,6 +4417,7 @@ DetectWutheringAndExit(&loginDetected := false) {
         if FileExist(closeIconPath) {
             try {
                 if ClickTemplateIfFound(closeIconPath, false) {
+                    noLoginSince := 0
                     ShowTip("✅ 檢測到叉叉提示 → 自動點擊", 800)
                     WriteLog("已在鳴潮 client 內安全點擊一次叉叉按鈕", "INFO")
                     Sleep 1000
@@ -4442,6 +4449,7 @@ DetectWutheringAndExit(&loginDetected := false) {
         }
 
         if HandleWutheringAccountLogin(hwnd,res,loginFrame.width,loginFrame.height,capturedAt,&accountLoginIo) {
+            noLoginSince := 0
             Sleep 900
             continue
         }
@@ -4497,6 +4505,9 @@ DetectWutheringAndExit(&loginDetected := false) {
             }
         }
 
+        loginSignal := foundUpdate || foundLoginBtn || foundLoginUI
+        if loginSignal
+            noLoginSince := 0
         if (foundUpdate && IsObject(btnCenter)) {
             hotfixResult := HandleWutheringHotfix(hwnd)
             if hotfixResult = "exited"
@@ -4509,10 +4520,17 @@ DetectWutheringAndExit(&loginDetected := false) {
         }
 
 
-        ; 登入與更新證據優先。僅在未見登入介面時沿用本次影格判斷是否已在遊戲內；
-        ; 命中只代表可走既有主畫面分支，仍須由呼叫端完成雙樣本驗證。
-        if !foundLoginBtn && !foundLoginUI && !foundUpdate && MonotonicTickMs() >= nextReadyCheck
-            && (!needsServer || MonotonicTickMs() >= earlyExitDeadline) {
+        ; MYTUF 切服時載入圖示可能先於連接按鈕出現。指定區服時不檢查主畫面模板，
+        ; 無登入證據則交由既有「未驗服」機制有限重建，絕不放行 LRMCAI 或寫入完成。
+        ; 未指定區服才能接續已在遊戲內的流程，後續仍須雙樣本驗證。
+        if needsServer && !loginSignal {
+            if !noLoginSince
+                noLoginSince := MonotonicTickMs()
+            else if MonotonicTickMs()-noLoginSince >= 120000 {
+                WriteStepResult("鳴潮檢測", false, "指定區服連續 120 秒未取得登入畫面，保留驗服要求")
+                return "unknown"
+            }
+        } else if !needsServer && !loginSignal && MonotonicTickMs() >= nextReadyCheck {
             nextReadyCheck := MonotonicTickMs()+10000
             try {
                 probeFrame := loginFrame.width = 1280 && loginFrame.height = 720

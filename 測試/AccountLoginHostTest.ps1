@@ -43,6 +43,18 @@ TestAccountLoginRoute() {
     GMTest_Assert(DetectWutheringAndExit(&detected) = "ready" && !detected,"未排程可用既有主畫面")
     CURRENT_SERVER_TARGET := "Asia", scenario := "early", captures := 0
     GMTest_Assert(DetectWutheringAndExit(&detected) = "login" && detected && captures = 1,"完整連接按鈕出現就開始選服")
+    ; MYTUF 兩次在約 30 秒因相似圖示提前結束，實際連接按鈕可在 43 秒後才出現。
+    ; 排程必須等真實登入證據，不得在選服前用主畫面模板取代登入判斷。
+    global tick, readyProbes
+    for mode in ["late","missing","dialogDelay","updateDelay"] {
+        scenario := mode, captures := 0, tick := 100000, readyProbes := 0
+        result := DetectWutheringAndExit(&detected)
+        GMTest_Assert(!readyProbes,"待驗服時不得以主畫面模板提早判定 ready")
+        if mode = "missing"
+            GMTest_Assert(result = "unknown" && !detected && tick >= 220000 && tick < 270000,"無登入證據時應有界等待並拒絕交接")
+        else
+            GMTest_Assert(result = "login" && detected && tick >= 143000,"載入較慢仍須進入選服流程")
+    }
     TestScheduledRoutes()
 }
 
@@ -147,13 +159,23 @@ ImagePutBuffer(args*) {
     return {width:1280,height:720,Crop:(*) => {ImageSearch:(*)=>1}}
 }
 IsValidImagePutSearchHit(*) {
+    global readyProbes
+    if scenario = "late" || scenario = "missing" || scenario = "dialogDelay" {
+        readyProbes++
+        return true
+    }
     return scenario = "ready"
 }
 ImagePutFile(args*) => 0
 class RapidOcr {
     ocr_from_file(args*) {
         global captures,scenario
+        global tick
         captures++
+        if scenario = "updateDelay" && tick < 255000
+            return [{text:"更新測試"},{text:""}]
+        if scenario = "missing" || (scenario = "late" && tick < 143000) || (scenario = "dialogDelay" && tick < 260000)
+            return [{text:""},{text:""}]
         if scenario = "embedded" && captures = 1
             return [{text:"KURO GAMES"},{text:"登录"},{text:"其他登录方式"}]
         if scenario = "ready"
@@ -164,7 +186,9 @@ class RapidOcr {
     }
 }
 HandleWutheringAccountLogin(hwnd,blocks,width,height,capturedAt,&io) {
-    global accountCalls,scenario
+    global accountCalls,scenario,tick
+    if scenario = "dialogDelay" && tick < 242000
+        return true
     if blocks.Length = 0 {
         if scenario = "owned" && accountCalls = 0 {
             accountCalls++
@@ -178,7 +202,7 @@ HandleWutheringAccountLogin(hwnd,blocks,width,height,capturedAt,&io) {
     accountCalls++
     return true
 }
-GH_IsCompletionText(args*) => false
+GH_IsCompletionText(text) => text = "更新測試"
 HandleWutheringHotfix(args*) => "retry"
 ShowTip(args*) => 0
 WriteStep(args*) => 0
