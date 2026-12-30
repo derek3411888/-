@@ -20,6 +20,5 @@
 | [原生工具](native-helper/) | 遊戲安裝偵測、版本維護與執行工具的 C# 原始碼 |
 | [網頁](remote-control-web/) | GitHub Pages 控制台 |
 | `payload.zip` | 自動更新使用的主程式、OCR 模型與必要執行檔 |
-| `self-hosted-server.zip` | 更新清單仍引用的既有伺服器套件，一般電腦端不需下載 |
 
 查閱程式碼可直接使用以上連結。手動執行原始碼時，需另取同版 `payload.zip` 內的執行檔、DLL 與模型。請保留原有目錄結構。
