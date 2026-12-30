@@ -11,13 +11,32 @@ class RapidOcr {
 	ptr := 0
 	; 正式流程使用同一份本機辨識引擎。切服在 1.8 秒內需連續取樣，
 	; 避免每次 OCR 重建大型模型。明確指定的測試模型與 DLL 不共用此實例。
+	static shared := 0
 	static Call(config?, dllpath?) {
-		static shared := 0
 		if IsSet(config) || IsSet(dllpath) || EnvGet('RAPIDOCR_MODELS') != ''
 			return super.Call(config?, dllpath?)
-		if !IsObject(shared)
-			shared := super.Call()
-		return shared
+		if !IsObject(this.shared)
+			this.shared := super.Call()
+		return this.shared
+	}
+
+	; 登入點擊只接受五秒內的畫面。啟動器單次推論已耗四秒時，
+	; 預留一秒給前景、區服及輸入檢查。本次程序才切換，下一次啟動重新評估。
+	; 僅替換正式共用實例，不覆寫外部模型或測試引擎。兩套字表的索引不可混用。
+	static UseMobileIfSlow(engine, elapsedMs) {
+		if elapsedMs < 4000 || !IsObject(this.shared) || engine != this.shared
+			|| engine.HasOwnProp('mobileFallback') || EnvGet('RAPIDOCR_MODELS') != ''
+			return false
+		dir := this.ResolveDefaultModelsDir()
+		rec := dir '\..\models_zh_hq\ch_PP-OCRv4_rec_mobile.onnx'
+		keys := dir '\..\models_zh_hq\ppocr_keys_v1.txt'
+		this.CheckAsset(rec, '48FC40F24F6D2A207A2B1091D3437EB3CC3EB6B676DC3EF9C37384005483683B')
+		this.CheckAsset(keys, 'D917D7489D2C20D2E4CEE8C17068F8AC54F6EE406A04BF5AC3B1FF5DC38E1E52')
+		; 偵測與方向模型沿用原檔，完整建立後才換掉引擎，避免初始化失敗留下半套狀態。
+		mobile := super.Call({models:dir, rec:rec, keys:keys, numThread:this.InferenceThreads()})
+		mobile.mobileFallback := true
+		this.shared := mobile
+		return true
 	}
 
 	; v6 Medium 字表的每一行對應固定輸出索引。空白與 CTC blank 由 DLL 補上，
@@ -43,9 +62,12 @@ class RapidOcr {
 		keys := dir '\ppocrv6_keys.txt'
 		this.CheckAsset(rec, '147EB8EA0CF81E5152881BE2664E0B83E6F04FEA8AFFAB5CC5878A4BF114C053')
 		this.CheckAsset(keys, 'B5F2BFE2BDD9448429E3E82B51C789775D9B42F2403D082B00662EB77E401C5D')
-		; 限制推論執行緒，保留遊戲與 LRMCAI 的運算空間。
-		threads := Min(8, Max(1, DllCall('Kernel32\GetActiveProcessorCount', 'ushort', 0xffff, 'uint') // 2))
-		return {models:dir, rec:rec, keys:keys, numThread:threads}
+		return {models:dir, rec:rec, keys:keys, numThread:this.InferenceThreads()}
+	}
+
+	; 正式與備援採相同執行緒上限，保留遊戲與 LRMCAI 的運算空間。
+	static InferenceThreads() {
+		return Min(8, Max(1, DllCall('Kernel32\GetActiveProcessorCount', 'ushort', 0xffff, 'uint') // 2))
 	}
 
 	/**

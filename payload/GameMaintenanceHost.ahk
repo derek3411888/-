@@ -1065,6 +1065,7 @@ GMHost_ReadKuroObservation() {
         image := ImagePutEncodedBuffer({Buffer:frame},"png"), blocks := []
         if !IsObject(c.ocrEngine)
             c.ocrEngine := RapidOcr()
+        ocrStart := MonotonicTickMs()
         rawBlocks := c.ocrEngine.ocr_from_binary(image,image.Size,0,true)
         for block in rawBlocks {
             if block.HasOwnProp("boxPoint") && block.boxPoint.Length >= 3
@@ -1080,6 +1081,15 @@ GMHost_ReadKuroObservation() {
             ; 裁切畫面只補讀右下角，不可單憑局部文字確認彈窗或重啟啟動器。
             if InStr(",play,update,download,resume,downloading,installing,verifying,","," retry.kind ",",true)
                 classified := retry
+        }
+        ; 慢速機器可能每幀都超出兩次確認的期限。換引擎後從下一幀重新取證，
+        ; 不把舊畫面的按鈕交給點擊流程，也不吞掉要求登入、錯誤或下載進度。
+        elapsed := MonotonicTickMs() - ocrStart
+        if !InStr(",login_required,error,downloading,installing,verifying,","," classified.kind ",",true)
+            && RapidOcr.UseMobileIfSlow(c.ocrEngine,elapsed) {
+            c.ocrEngine := RapidOcr()
+            WriteLog("庫洛啟動器 OCR 耗時 " elapsed " ms，本輪改用已驗證的 PP-OCRv4 Mobile，重新取樣確認按鈕","WARN")
+            return unknown
         }
         ; 任一辨識階段若換了程序、失焦或客戶區尺寸改變，捨棄整次樣本。
         after := GMHost_InspectLauncherWindow(target.hwnd)
