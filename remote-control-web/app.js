@@ -1,6 +1,6 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-app.js";
 import { attachMaintenanceUI, maintenanceViewModel } from "./game-maintenance-view.js?v=maintenance-preview-v3";
-import { companyView, assertCompanyReady, companyRequestUpdate, companyRequestStatus, directOptions } from "./company-bridge-client.js?v=4";
+import { companyView, assertCompanyReady, companyRequestUpdate, companyRequestStatus, directOptions } from "./direct-client.js?v=1";
 import {
   collection,
   doc,
@@ -31,7 +31,7 @@ const COMMAND_HISTORY_LIMIT = 30;
 const SETTINGS_SCHEMA_VERSION = 1;
 const SUPPORTED_SERVERS = ["America", "Europe", "Asia", "HMT(HK,MO,TW)", "SEA"];
 const MAX_REMOTE_SERVERS = SUPPORTED_SERVERS.length;
-const WEB_BUILD = "pages-20261227-2";
+const WEB_BUILD = "pages-20261230-1";
 
 const app = initializeApp(FIREBASE_CONFIG);
 const db = getFirestore(app);

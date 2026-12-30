@@ -104,7 +104,7 @@ GMU_ClassifyLauncher(blocks,identity) {
             : RegExMatch(actionText,"^(开始游戏|启动游戏|[進进]入游戏|startgame|play)$") ? "play"
             : RegExMatch(actionText,"^(继续|继续下载|继续更新|恢[復复]下载|resume|resumedownload)$") ? "resume"
             : RegExMatch(actionText,"^(确认|确定|confirm|ok)$") ? "confirm" : ""
-        ; MYTUF 官版與 MYDESKPC 的 Steam 3.2.0.3 實測均將「進入遊戲」讀成「進入游」。
+        ; 官方版與 Steam 3.2.0.3 實測均將「進入遊戲」讀成「進入游」。
         ; 僅在已核對版本與右下按鈕區內接受這個完整誤讀，仍須通過唯一按鈕及兩次取樣。
         if kind = "" && (identity.launcherVersion = "2.6.5.0" || identity.launcherVersion = "3.2.0.2"
             || (identity.launcherVersion = "3.2.0.3" && GM_Value(identity,"steamKuro",false)))

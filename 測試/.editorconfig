@@ -1,3 +1,0 @@
-# Windows PowerShell 5.1 must not decode Chinese paths/fixtures using ANSI.
-[*.ps1]
-charset = utf-8-bom

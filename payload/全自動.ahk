@@ -2777,7 +2777,7 @@ if (gate.mode = "managed_update") {
 } else {
     if !EnsureWutheringRunning()
         ExitApp
-    ; MYTUF 的網路錄影位置可能花二十多秒才回報無法寫入。
+    ; 網路錄影位置可能花二十多秒才回報無法寫入。
     ; 已有錄影照常接管；排程需要選服且要新開網路錄影時，先搶在遊戲自動進場前核對區服。
     deferredRecording := CURRENT_SERVER_TARGET != "" && SCREEN_RECORDING_ENABLED
         && !__SCREEN_RECORDING_ACTIVE && SubStr(SCREEN_RECORDING_OUTPUT_DIR,1,2) = "\\"
@@ -4520,7 +4520,7 @@ DetectWutheringAndExit(&loginDetected := false) {
         }
 
 
-        ; MYTUF 切服時載入圖示可能先於連接按鈕出現。指定區服時不檢查主畫面模板，
+        ; 切服時載入圖示可能先於連接按鈕出現。指定區服時不檢查主畫面模板，
         ; 無登入證據則交由既有「未驗服」機制有限重建，絕不放行 LRMCAI 或寫入完成。
         ; 未指定區服才能接續已在遊戲內的流程，後續仍須雙樣本驗證。
         if needsServer && !loginSignal {
