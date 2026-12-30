@@ -456,6 +456,109 @@ namespace Wuthering.Native
             }
         }
 
+        // OCR 資產獨立於 FFmpeg 的下載規則。來源、檔名及兩種雜湊皆固定，
+        // 網頁與設定檔不能傳入任意網址或路徑。只有完整驗證後才取代同目錄的快取。
+        const string OcrSource = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/rec/PP-OCRv6_rec_medium.onnx";
+        const long OcrSize = 76629984;
+        const string OcrOriginalHash = "EEF444829DBBE18D7FEA59A3F6EB75647518D2B3A9568D27C92E42940204894B";
+        const string OcrInstalledHash = "147EB8EA0CF81E5152881BE2664E0B83E6F04FEA8AFFAB5CC5878A4BF114C053";
+
+        static bool CheckOcrFile(FileStream file, string expected, Func<bool> cancelled, Stopwatch clock, TimeSpan deadline)
+        {
+            return file.Length == OcrSize &&
+                BitConverter.ToString(HashStream(file, cancelled, clock, deadline, "OCR")).Replace("-", "") == expected;
+        }
+
+        static void ReadOcrModel(FileStream file, Uri uri, Func<bool> cancelled, Stopwatch clock, TimeSpan deadline)
+        {
+            for (int hop = 0; hop <= 4; hop++)
+            {
+                CheckOperation(cancelled, clock, deadline, "OCR");
+                // ModelScope 的檔案請求會轉向帶有效期的 CDN 網址。只跟隨同站 HTTPS，
+                // 不寫出簽名參數，不接受降級、其他主機或含帳密的轉址。
+                if (uri.Scheme != Uri.UriSchemeHttps || !uri.IsDefaultPort || uri.UserInfo.Length != 0 ||
+                    uri.Fragment.Length != 0 || !uri.IdnHost.EndsWith(".modelscope.cn", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("OCR redirect rejected");
+                HttpWebRequest request = (HttpWebRequest)WebRequest.Create(uri);
+                request.AllowAutoRedirect = false;
+                request.Timeout = RemainingTimeout(clock, deadline, 30000);
+                request.ReadWriteTimeout = RemainingTimeout(clock, deadline, 20000);
+                request.UserAgent = "AHK-Launcher/2.0";
+                using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
+                {
+                    if (IsRedirect(response.StatusCode))
+                    {
+                        string location = response.Headers[HttpResponseHeader.Location];
+                        if (String.IsNullOrEmpty(location)) throw new InvalidDataException("Empty OCR redirect");
+                        uri = new Uri(uri, location);
+                        continue;
+                    }
+                    if (response.StatusCode != HttpStatusCode.OK ||
+                        (response.ContentLength != -1 && response.ContentLength != OcrSize))
+                        throw new InvalidDataException("Unexpected OCR response");
+                    using (Stream input = response.GetResponseStream())
+                    {
+                        byte[] buffer = new byte[65536];
+                        int n;
+                        while ((n = input.Read(buffer, 0, buffer.Length)) > 0)
+                        {
+                            CheckOperation(cancelled, clock, deadline, "OCR");
+                            if (file.Position + n > OcrSize) throw new InvalidDataException("Oversized OCR model");
+                            file.Write(buffer, 0, n);
+                        }
+                    }
+                    return;
+                }
+            }
+            throw new InvalidDataException("Too many OCR redirects");
+        }
+
+        internal static void EnsureMediumModel(string root, Func<bool> cancelled)
+        {
+            root = NormalizeRoot(root);
+            string target = SafePath(root, Path.Combine(root, @"tools\ocr\multi_PP-OCRv6_rec_medium_ir8.onnx"));
+            Stopwatch clock = Stopwatch.StartNew();
+            TimeSpan deadline = TimeSpan.FromMinutes(5);
+            EnsureParentDirectory(root, target);
+            if (File.Exists(target))
+            {
+                using (FileStream cached = File.OpenRead(target))
+                    if (CheckOcrFile(cached, OcrInstalledHash, cancelled, clock, deadline)) return;
+            }
+
+            string temporary = SafePath(root, target + "." + Guid.NewGuid().ToString("N") + ".partial");
+            try
+            {
+                using (FileStream file = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+                {
+                    // CDN 偶爾回傳已過期連結。僅在網路錯誤時重新向相同版本的來源取一次。
+                    try { ReadOcrModel(file, new Uri(OcrSource), cancelled, clock, deadline); }
+                    catch (WebException networkError)
+                    {
+                        if (networkError.Response != null) networkError.Response.Dispose();
+                        file.SetLength(0);
+                        file.Position = 0;
+                        ReadOcrModel(file, new Uri(OcrSource + "?download=true"), cancelled, clock, deadline);
+                    }
+                    if (!CheckOcrFile(file, OcrOriginalHash, cancelled, clock, deadline))
+                        throw new InvalidDataException("OCR source digest mismatch");
+                    // 此固定模型的圖只使用 opset 11。將第一欄 ir_version 從 10 改成 8，
+                    // 不改權重、字表、圖或算子；若上游格式更動，兩端的檢查均會拒收。
+                    file.Position = 0;
+                    if (file.ReadByte() != 8 || file.ReadByte() != 10)
+                        throw new InvalidDataException("Unexpected OCR header");
+                    file.Position = 1;
+                    file.WriteByte(8);
+                    file.Flush(true);
+                    if (!CheckOcrFile(file, OcrInstalledHash, cancelled, clock, deadline))
+                        throw new InvalidDataException("OCR install digest mismatch");
+                }
+                CheckOperation(cancelled, clock, deadline, "OCR");
+                AtomicPublish(root, temporary, target);
+            }
+            finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        }
+
         internal static Uri ValidateDownloadUri(string value)
         {
             Uri uri;
@@ -957,6 +1060,12 @@ namespace Wuthering.Native
                     if (args.Length != 7) throw new IOException("Invalid hash arguments");
                     parent = new ParentLease(ParseProcessId(args[4]), ParseCreation(args[5]), args[6]);
                     ComputeSha256(args[1], args[2], args[3], parent.IsCancelled, TimeSpan.FromMilliseconds(HashDeadlineMilliseconds));
+                }
+                else if (mode == "ocr-medium")
+                {
+                    if (args.Length != 5) throw new IOException("Invalid OCR arguments");
+                    parent = new ParentLease(ParseProcessId(args[2]), ParseCreation(args[3]), args[4]);
+                    EnsureMediumModel(args[1], parent.IsCancelled);
                 }
                 else if (mode == "download")
                 {

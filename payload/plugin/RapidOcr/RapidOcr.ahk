@@ -3,12 +3,51 @@
  * A cross platform OCR Library based on PaddleOCR & OnnxRuntime
  * @author thqby, RapidAI
  * @date 2024/08/07
- * @version 1.1.0 (bundled PP-OCRv4 mobile compatibility profile)
+ * @version 1.2.0 (PP-OCRv6 Medium recognition, IR 8)
  * @license Apache-2.0
  ***********************************************************************/
 
 class RapidOcr {
 	ptr := 0
+	; 正式流程使用同一份本機辨識引擎。切服在 1.8 秒內需連續取樣，
+	; 避免每次 OCR 重建大型模型。明確指定的測試模型與 DLL 不共用此實例。
+	static Call(config?, dllpath?) {
+		static shared := 0
+		if IsSet(config) || IsSet(dllpath) || EnvGet('RAPIDOCR_MODELS') != ''
+			return super.Call(config?, dllpath?)
+		if !IsObject(shared)
+			shared := super.Call()
+		return shared
+	}
+
+	; v6 Medium 字表的每一行對應固定輸出索引。空白與 CTC blank 由 DLL 補上，
+	; 不允許手動附加中文字。模型只改用相容的 IR 8 標頭，未修改權重或運算。
+	static CheckAsset(path, expected) {
+		bytes := FileRead(path, 'RAW')
+		digest := Buffer(32), length := 32
+		if !DllCall('Crypt32\CryptHashCertificate2', 'wstr', 'SHA256', 'uint', 0, 'ptr', 0,
+			'ptr', bytes, 'uint', bytes.Size, 'ptr', digest, 'uint*', &length) || length != 32
+			throw Error('無法驗證 OCR 檔案：' path)
+		hash := ''
+		Loop 32
+			hash .= Format('{:02X}', NumGet(digest, A_Index - 1, 'uchar'))
+		if hash != expected
+			throw Error('OCR 模型或字典版本不符，請重新取得完整更新包：' path)
+	}
+
+	static MediumConfig(dir) {
+		; 正式安裝使用與 payload 分離的持久快取；離線開發可直接使用已驗證的同名模型。
+		rec := dir '\multi_PP-OCRv6_rec_medium_ir8.onnx'
+		if !FileExist(rec)
+			rec := dir '\..\..\..\..\tools\ocr\multi_PP-OCRv6_rec_medium_ir8.onnx'
+		keys := dir '\ppocrv6_keys.txt'
+		this.CheckAsset(rec, '147EB8EA0CF81E5152881BE2664E0B83E6F04FEA8AFFAB5CC5878A4BF114C053')
+		this.CheckAsset(keys, 'B5F2BFE2BDD9448429E3E82B51C789775D9B42F2403D082B00662EB77E401C5D')
+		; 限制推論執行緒，保留遊戲與 LRMCAI 的運算空間。
+		threads := Min(8, Max(1, DllCall('Kernel32\GetActiveProcessorCount', 'ushort', 0xffff, 'uint') // 2))
+		return {models:dir, rec:rec, keys:keys, numThread:threads}
+	}
+
 	/**
 	 * @param {Map|Object} config Set det, rec, cls model location path, keys.txt path, thread number.
 	 * @param {String} [config.models] dir of model files
@@ -36,6 +75,13 @@ class RapidOcr {
 			config := { models: defaultModels }
 		else if !HasProp(config, 'models')
 			config.models := defaultModels
+		; 只接受正式配套的 Medium 版本，不能自動載入其他未驗證的 v5／v6 圖。
+		if !config.HasOwnProp('rec') && RegExMatch(config.models, 'i)[\\/]models_v6_medium[\\/]?$') {
+			official := RapidOcr.MediumConfig(config.models)
+			if config.HasOwnProp('numThread')
+				official.numThread := config.numThread
+			config := official
+		}
 		if !FileExist(config.models) 
 			config.models := unset
 		det_model := cls_model := rec_model := keys_dict := '', numThread := 2
@@ -74,6 +120,8 @@ class RapidOcr {
 			} else if !FileExist(%k%)
 				Throw TargetError('file "' k '" does not exist')
 		this.ptr := DllCall('RapidOcrOnnx\OcrInit', 'str', det_model, 'str', cls_model, 'str', rec_model, 'str', keys_dict, 'int', numThread, 'ptr')
+		if !this.ptr
+			throw Error('RapidOCR 初始化失敗，請核對完整模型與字典。')
 	}
 	__Delete() => this.ptr && DllCall('RapidOcrOnnx\OcrDestroy', 'ptr', this)
 
@@ -83,13 +131,7 @@ class RapidOcr {
 		if (envModels != '' && DirExist(envModels))
 			return envModels
 
-		for candidate in ['models_zh_hq', 'models_zh_best', 'models_zh_cn', 'models_ppocr_v4', 'models'] {
-			fullPath := baseDir candidate
-			if DirExist(fullPath)
-				return fullPath
-		}
-
-		return baseDir 'models'
+		return baseDir 'models_v6_medium'
 	}
 
 	static SelectPreferredModelPath(candidates, role) {
@@ -99,7 +141,7 @@ class RapidOcr {
 		bestPath := ''
 		bestScore := -2147483648
 		for path in candidates {
-			; 目前隨附的 RapidOcrOnnx 1.2.2 DLL 無法載入 PP-OCRv5/v6 graph。
+			; 未轉換的 v5／v6 使用較新的 IR，只有上面核對過的專用組合可載入。
 			; 明確略過，避免使用者額外放入新模型後初始化直接崩潰。
 			if RegExMatch(StrLower(path), 'pp[-_]?ocrv?[56]|ocrv[56]')
 				continue
@@ -117,6 +159,8 @@ class RapidOcr {
 		files := []
 		loop files dir '\*.onnx', 'F'
 			files.Push(A_LoopFileName)
+		if RegExMatch(dir, 'i)[\\/]models_v6_medium[\\/]?$') && !FileExist(dir '\multi_PP-OCRv6_rec_medium_ir8.onnx')
+			files.Push('PP-OCRv6 Medium（安裝目錄 tools\ocr）')
 		text := 'dir=' dir
 		for name in files
 			text .= ' | ' name

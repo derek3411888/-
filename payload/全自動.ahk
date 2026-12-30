@@ -157,8 +157,8 @@ global WUTHERING_STARTUP_WAIT_SEC := 45
 global WUTHERING_UPDATE_RECOVERY_WAIT_SEC := 300
 global WUTHERING_NO_WINDOW_TOLERANCE := 3
 global WUTHERING_NO_WINDOW_RESTART_SEC := 180
-global PAYLOAD_BUILD_VERSION := "5.52"
-global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.66"
+global PAYLOAD_BUILD_VERSION := "5.53"
+global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.67"
 global LAST_INPUT_ACTIVATION_FAILURE_CODE := ""
 global LAST_INPUT_ACTIVATION_FAILURE_DETAIL := ""
 global SERVER_SCHEDULE_ENABLED := false
@@ -2725,6 +2725,24 @@ if (SERVER_SCHEDULE_ENABLED && SERVER_SCHEDULE_LIST.Length > 0 && CURRENT_SERVER
     try RC_ReportRuntimeState()
     WriteLog("今日循環無待執行伺服器，程式將保持停止", "WARN")
     ExitApp
+}
+
+; 先安裝並驗證辨識模型，再進入會讀取遊戲畫面的維護流程。正式模型放在 tools，
+; 更新或重新解壓 payload 時不會清掉。故障時不清場、不送鍵、不記錄任何伺服器完成。
+try {
+    if EnvGet("RAPIDOCR_MODELS") = "" && !FileExist(RapidOcr.ResolveDefaultModelsDir() "\multi_PP-OCRv6_rec_medium_ir8.onnx") {
+        WriteStep("準備文字辨識", "檢查 PP-OCRv6 Medium，首次使用或快取損壞時下載約 77 MB")
+        modelResult := NativeBootstrap_Run("ocr-medium", [], 335000)
+        if modelResult != 0
+            throw Error("模型下載或雜湊檢查失敗，退出碼=" modelResult)
+    }
+    ; 預載引擎和字表，使第一次限時登入辨識不必負擔模型初始化成本。
+    RapidOcr()
+    WriteLog("文字辨識引擎與字典已載入")
+} catch as ocrError {
+    WriteLog("文字辨識尚未就緒：" ocrError.Message, "ERROR")
+    WriteStep("文字辨識未就緒", "請檢查網路與安裝目錄，再重新啟動。保留原任務進度。", "ERROR")
+    ExitApp 1
 }
 
 gate := GM_WaitForStartupGate()

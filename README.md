@@ -19,6 +19,10 @@
 | [啟動器原始碼](打包啟動器.ahk) 與 `Launcher*.ahk` | 版本檢查、更新及程序交接 |
 | [原生工具](native-helper/) | 遊戲安裝偵測、版本維護與執行工具的 C# 原始碼 |
 | [網頁](remote-control-web/) | GitHub Pages 控制台 |
-| `payload.zip` | 自動更新使用的主程式、OCR 模型與必要執行檔 |
+| `payload.zip` | 主程式、文字偵測器、辨識字表與必要執行檔 |
 
-查閱程式碼可直接使用以上連結。手動執行原始碼時，需另取同版 `payload.zip` 內的執行檔、DLL 與模型。請保留原有目錄結構。
+## 第一次啟動的文字辨識模型
+
+首次啟動需要連網，程式會從 [RapidAI 的 ModelScope 模型庫](https://www.modelscope.cn/models/RapidAI/RapidOCR) 下載約 77 MB 的 PP-OCRv6 Medium。模型通過 SHA-256 驗證後放在安裝目錄的 `tools\ocr`，更新時可重複使用。若下載失敗，請確認網路與目錄寫入權限，再重新啟動。
+
+字典含 18,708 個項目，與模型輸出順序相符。請勿手動新增或重排文字。原始碼使用者需從同版 `payload.zip` 取得執行檔、DLL、偵測與方向模型、字表及授權文件，並保留原目錄結構。
