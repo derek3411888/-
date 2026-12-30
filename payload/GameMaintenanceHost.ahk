@@ -1082,28 +1082,29 @@ GMHost_ReadKuroObservation() {
             if InStr(",play,update,download,resume,downloading,installing,verifying,","," retry.kind ",",true)
                 classified := retry
         }
-        ; 慢速機器可能每幀都超出兩次確認的期限。換引擎後從下一幀重新取證，
-        ; 不把舊畫面的按鈕交給點擊流程，也不吞掉要求登入、錯誤或下載進度。
+        ; 保留完整 Medium。只扣除當次實際推論時間，視窗失焦及其他等待不算推論。
         elapsed := MonotonicTickMs() - ocrStart
-        if !InStr(",login_required,error,downloading,installing,verifying,","," classified.kind ",",true)
-            && RapidOcr.UseMobileIfSlow(c.ocrEngine,elapsed) {
-            c.ocrEngine := RapidOcr()
-            WriteLog("庫洛啟動器 OCR 耗時 " elapsed " ms，本輪改用已驗證的 PP-OCRv4 Mobile，重新取樣確認按鈕","WARN")
-            return unknown
-        }
         ; 任一辨識階段若換了程序、失焦或客戶區尺寸改變，捨棄整次樣本。
         after := GMHost_InspectLauncherWindow(target.hwnd)
         if !GMU_TargetMatchesLauncher(install,target,after) || !after.foregroundVerified
             return unknown
-        WinGetClientPos(,,&currentW,&currentH,"ahk_id " target.hwnd)
-        if currentW != captureW || currentH != captureH
+        WinGetClientPos(&currentX,&currentY,&currentW,&currentH,"ahk_id " target.hwnd)
+        if currentW != captureW || currentH != captureH || currentX != captureX || currentY != captureY
             return unknown
+        ; 慢速結果不可直接觸發點擊。現場重取同一按鈕，逾時或文字變動就丟棄樣本。
+        if IsObject(classified.button) && elapsed >= 4000 {
+            if elapsed > 90000 || !GM_OcrButtonUnchanged(frame,
+                ImagePutBuffer({Screenshot:[captureX,captureY,captureW,captureH]}),classified.button)
+                || !WinActive("ahk_id " target.hwnd)
+                return unknown
+            WriteLog("庫洛啟動器 Medium OCR 耗時 " elapsed " ms，已重新擷取並核對按鈕")
+        }
         phase := InStr(",update,download,resume,play,confirm,launcher_update,launcher_restart,","," classified.kind ",",true) ? "unknown" : classified.kind
         if classified.kind = "play"
             phase := "update_ready"
         return {phase:phase,progressPercent:classified.percent,observedAt:RC_UnixMs(),identityVerified:true,
             detail:classified.evidence,errorCode:classified.kind = "error" ? "KURO_UPDATE_ERROR" : "",target:target,button:classified.button,kind:classified.kind,
-            launcherVersion:layout.launcherVersion,identityKey:identity.key}
+            launcherVersion:layout.launcherVersion,identityKey:identity.key,ocrMs:elapsed}
     } catch as err {
         unknown.detail := "官方更新器觀察失敗：" err.Message
         return unknown

@@ -14,6 +14,9 @@ GM_StableLaunch(install,hooks,timeoutMs := 30000) {
     launched := false, played := false, lastButton := 0, nextProbe := 0
     hasUi := GMU_HasKuroUi(install), sent := Map(), updating := false
     progressStage := "", highest := -1, reported := -1
+    ; 初次等待最多補回兩次各 90 秒的推論，避免慢速機器只來得及取一張圖。
+    ; 更新停滯、遊戲視窗等待及 STOP/PAUSE 的處理維持原本上限。
+    ocrBudget := 180000
     deadline := hooks.Now.Call()+timeoutMs, graceUsed := false
     loop {
         intent := GM_StableIntent(hooks)
@@ -58,6 +61,10 @@ GM_StableLaunch(install,hooks,timeoutMs := 30000) {
                 continue
             }
             kind := GM_Value(observed,"identityVerified",false) ? GM_Value(observed,"kind","") : ""
+            if !updating && kind != "" && ocrBudget > 0 {
+                spent := Min(ocrBudget,90000,Max(0,GM_Value(observed,"ocrMs",0)))
+                deadline += spent, ocrBudget -= spent
+            }
             if kind = "login_required" || kind = "error"
                 return {ok:false,errorCode:"KURO_MANUAL_ACTION",detail:kind = "login_required"
                     ? "官方啟動器要求登入，請先登入" : "官方啟動器回報更新錯誤，請檢查下載及磁碟空間"}
@@ -135,7 +142,7 @@ GM_StableActionLabel(kind) {
 
 ; 使用啟動器程序身分、版本和按鈕中心交叉確認，容許少量 OCR 座標抖動。
 GM_StableButtonSample(observed) {
-    return {confirmed:true,identityKey:observed.identityKey,
+    return {confirmed:true,identityKey:observed.identityKey,ocrMs:GM_Value(observed,"ocrMs",0),
         evidence:observed.kind "|" observed.launcherVersion "|" Round(observed.button.x/5) "|" Round(observed.button.y/5)}
 }
 

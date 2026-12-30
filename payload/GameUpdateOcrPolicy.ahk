@@ -49,8 +49,10 @@ GMU_ConfirmMaintenance(previous,candidate,nowMs,captureId) {
         return result
     result.count := 1
     age := nowMs - GM_Value(previous,"lastSeen",0)
+    ; 只有已驗證的啟動器按鈕提供本張推論耗時。維護公告及未計時的樣本仍採十秒上限。
+    ocrMs := Min(90000,Max(0,GM_Value(candidate,"ocrMs",0)))
     if (IsObject(previous) && previous.identityKey = result.identityKey && previous.evidence = result.evidence
-        && previous.captureId != captureId && age >= 250 && age <= 10000) {
+        && previous.captureId != captureId && age >= 250 && age <= 10000+ocrMs) {
         result.count := Min(2,previous.count + 1), result.confirmed := result.count >= 2
     }
     return result

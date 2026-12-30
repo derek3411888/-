@@ -36,6 +36,8 @@ GH_Same(first,second) {
 
 ; One click per held game process. A completed mouse call is not exit evidence.
 GH_ConfirmAndWait(io,timeoutMs := 30000) {
+    ; 只補回已驗證的兩次 OCR 工作時間，無法辨識仍在原定期限返回等待。
+    ocrBudget := 180000
     deadline := io.Now()+timeoutMs, previous := 0
     while io.Now() < deadline {
         intent := io.Intent()
@@ -54,12 +56,15 @@ GH_ConfirmAndWait(io,timeoutMs := 30000) {
             return io.sent ? "exited" : "changed"
         if !io.sent {
             obs := io.Observe()
+            ocrMs := obs.valid && obs.HasOwnProp("ocrMs") ? Min(90000,Max(0,obs.ocrMs)) : 0
+            spent := Min(ocrBudget,ocrMs)
+            deadline += spent, ocrBudget -= spent
             if io.Now() >= deadline
                 break
             if obs.valid && io.Now()-obs.capturedAt >= 0 && io.Now()-obs.capturedAt <= 5000 {
                 if IsObject(previous) && obs.frame != previous.frame
                     && obs.capturedAt-previous.capturedAt >= 300
-                    && obs.capturedAt-previous.capturedAt <= 5000
+                    && obs.capturedAt-previous.capturedAt <= 5000+ocrMs
                     && GH_Same(previous.candidate,obs.candidate) && io.Intent() = "RUN" {
                     if io.Confirm(obs)
                         io.sent := true

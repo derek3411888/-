@@ -9,6 +9,33 @@ GM_Value(value, key, fallback := "") {
     return value.HasOwnProp(key) ? value.%key% : fallback
 }
 
+; 慢速 OCR 結束後只核對原文字位置，不用像素尋找新按鈕。兩張圖必須來自同一客戶區。
+; 比對中心 80×24 內的高反差筆畫方向，容許背景動畫的亮度變化。
+; 空白、文字消失或明顯變形都不更新取樣時間，下一輪必須重做完整 OCR。
+GM_OcrButtonUnchanged(before,after,point) {
+    if !IsObject(point) || before.width != after.width || before.height != after.height
+        return false
+    x := Round(point.x), y := Round(point.y)
+    if x < 40 || y < 12 || x+40 >= before.width || y+12 >= before.height
+        return false
+    edges := 0, matched := 0
+    loop 12 {
+        row := y-12+2*(A_Index-1)
+        loop 39 {
+            col := x-40+2*(A_Index-1)
+            ; 文字為深淺對比，取綠色通道的水平差值，避免整片相同底色造成誤判。
+            delta := ((before[col,row] >> 8) & 255) - ((before[col+3,row] >> 8) & 255)
+            if Abs(delta) < 48
+                continue
+            current := ((after[col,row] >> 8) & 255) - ((after[col+3,row] >> 8) & 255)
+            edges++
+            if Abs(current) >= 24 && (delta > 0) = (current > 0)
+                matched++
+        }
+    }
+    return edges >= 10 && matched >= edges*0.85
+}
+
 GM_DefaultState() {
     return {schemaVersion:1, phase:"CHECKING_NOTICE", overlay:"", eventId:"", revision:"", gameVersion:"", sourceUrl:"",
         startsAt:0, expectedOpenAt:0, provider:"unknown", fingerprint:"", runCycle:"", targetServer:"",

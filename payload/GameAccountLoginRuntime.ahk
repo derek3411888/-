@@ -1,5 +1,6 @@
 #Requires AutoHotkey v2.0
 #Include GameAccountLogin.ahk
+#Include GameMaintenancePolicy.ahk
 
 class GameAccountLoginIo {
     attempts := 0
@@ -177,7 +178,9 @@ class GameAccountLoginIo {
             obs.width := frame.width, obs.height := frame.height
             obs.originX := rect.x, obs.originY := rect.y
             ImagePutFile({Buffer:frame},path)
+            ocrStart := this.Now()
             blocks := this.ocr.ocr_from_file(path,,true)
+            elapsed := this.Now()-ocrStart
             obs.accountDialog := GL_IsAccountDialog(blocks)
             obs.candidate := connect ? GL_ConnectCandidate(blocks,frame.width,frame.height)
                 : GL_Classify(blocks,frame.width,frame.height)
@@ -195,6 +198,17 @@ class GameAccountLoginIo {
                 obs.targetWidth := target.w, obs.targetHeight := target.h
                 obs.targetX := rect.x+obs.candidate.x-target.x
                 obs.targetY := rect.y+obs.candidate.y-target.y
+                ; 慢速辨識後須看得到相同筆畫才能以重拍時間計算五秒期限。
+                ; 原始座標、程序、前景、遮擋與第二次完整辨識依舊分別驗證。
+                if elapsed >= 4000 {
+                    refreshedAt := this.Now()
+                    if elapsed > 90000 || this.Intent() != "RUN" || !this.Unoccluded(rect,this.VisibleStack())
+                        || !this.Surface(rect).ok || !GM_OcrButtonUnchanged(frame,this.Capture(rect),obs.candidate) {
+                        obs.candidate := 0
+                        return obs
+                    }
+                    obs.capturedAt := refreshedAt
+                }
                 if !this.Unoccluded(rect,this.VisibleStack()) || !this.Surface(rect).ok || !this.FinalGuard(obs,false)
                     obs.candidate := 0
                 else

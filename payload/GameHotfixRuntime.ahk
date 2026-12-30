@@ -1,5 +1,6 @@
 #Requires AutoHotkey v2.0
 #Include GameHotfixRecovery.ahk
+#Include GameMaintenancePolicy.ahk
 
 class GameHotfixIo {
     __New(hwnd) {
@@ -37,9 +38,20 @@ class GameHotfixIo {
         try {
             frame := ImagePutBuffer("ahk_id " this.hwnd)
             ImagePutFile({Buffer:frame},path)
+            started := this.Now()
             blocks := this.ocr.ocr_from_file(path, , true)
+            obs.ocrMs := this.Now()-started
             obs.candidate := GH_Classify(blocks,frame.width,frame.height)
             obs.width := frame.width, obs.height := frame.height
+            ; 只有重拍仍看得到同一按鈕的慢速樣本可供後續兩次確認。
+            if IsObject(obs.candidate) && obs.ocrMs >= 4000 {
+                refreshedAt := this.Now()
+                if obs.ocrMs > 90000 || this.Intent() != "RUN" || this.Alive() != true
+                    || GMHost_GetManagedGameHwnd() != this.hwnd
+                    || !GM_OcrButtonUnchanged(frame,ImagePutBuffer("ahk_id " this.hwnd),obs.candidate)
+                    return obs
+                obs.capturedAt := refreshedAt
+            }
             obs.valid := IsObject(obs.candidate)
         } catch as err {
             WriteLog("小更新確認 OCR 失敗：" err.Message,"WARN")

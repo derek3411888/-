@@ -157,8 +157,8 @@ global WUTHERING_STARTUP_WAIT_SEC := 45
 global WUTHERING_UPDATE_RECOVERY_WAIT_SEC := 300
 global WUTHERING_NO_WINDOW_TOLERANCE := 3
 global WUTHERING_NO_WINDOW_RESTART_SEC := 180
-global PAYLOAD_BUILD_VERSION := "5.54"
-global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.68"
+global PAYLOAD_BUILD_VERSION := "5.55"
+global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.69"
 global LAST_INPUT_ACTIVATION_FAILURE_CODE := ""
 global LAST_INPUT_ACTIVATION_FAILURE_DETAIL := ""
 global SERVER_SCHEDULE_ENABLED := false
@@ -11657,13 +11657,24 @@ VerifyLoginServerTarget(hwnd, target, timeoutMs := 1800, stableNeeded := 2,
     if (expected = "")
         return {ok: false, observed: "", rawText: "", reason: "invalid_target"}
 
+    ; 驗服的短輪詢期限用來等畫面，不讓第一張耗時的 Medium 辨識吃掉第二次機會。
+    ; 最多補兩張的時間，無結果、錯服及不同區服交替仍會到期。
+    ocrBudget := 180000
     deadline := MonotonicTickMs() + Max(500, timeoutMs)
     stable := 0
     lastObserved := ""
     lastRaw := ""
     lastReason := ""
     while (MonotonicTickMs() <= deadline) {
+        started := MonotonicTickMs()
         sample := ReadLoginServerLabel(hwnd, purpose)
+        elapsed := MonotonicTickMs() - started
+        if elapsed > 90000
+            return {ok:false,observed:"",rawText:"",reason:"ocr_timeout",stable:0}
+        if sample.server = expected && stable+1 < stableNeeded {
+            spent := Min(ocrBudget,elapsed)
+            deadline += spent, ocrBudget -= spent
+        }
         lastObserved := sample.server
         lastRaw := sample.rawText
         lastReason := sample.reason
