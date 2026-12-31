@@ -57,7 +57,9 @@ class LrmApi {
     __New(path, expectedPid := 0) {
         if RegExMatch(path,"i)\.lnk$")
             FileGetShortcut(path,&path)
-        SplitPath path,,&dir
+        SplitPath path,&fileName,&dir
+        if dir = "" || fileName != "LRMCAI.exe"
+            throw Error("LRMCAI 設定路徑無效")
         ep := LrmJson.Parse(FileRead(dir "\_internal\datas\api_endpoint.json","UTF-8 m65536"))
         if ep["host"] != "127.0.0.1" || !IsInteger(ep["port"]) || ep["port"] < 1 || ep["port"] > 65535
             || !IsInteger(ep["pid"]) || ep["pid"] <= 0 || (expectedPid && expectedPid != ep["pid"])
@@ -71,6 +73,27 @@ class LrmApi {
             throw Error("LRMCAI API 身分不符")
     }
     Call(route,body := "") {
+        result := LrmJson.Parse(this.Request(route,body))
+        if !result["ok"]
+            throw Error("LRMCAI 拒絕請求")
+        return result.Get("data","")
+    }
+
+    ; 1280×720 的 PNG 回應可能超過一般 JSON 上限。圖片只走明確的專用端點，
+    ; 不讓任何其他 API 擴大回應限制或自行指定檔名。整張圖僅供本機比較。
+    GameFrame(hwnd) {
+        raw := this.Request("vision/screenshot",'{"region":[0,0,1280,720]}')
+        if !RegExMatch(raw,'"ok"\s*:\s*true\b') || !RegExMatch(raw,'"hwnd"\s*:\s*(\d+)\b',&handle)
+            || Integer(handle[1]) != hwnd || !RegExMatch(raw,'"image_size"\s*:\s*\[\s*1280\s*,\s*720\s*\]')
+            || !RegExMatch(raw,'"image_base64"\s*:\s*"(iVBORw0KGgo[A-Za-z0-9+/]+=*)"',&match)
+            throw Error("LRMCAI 圖片不符")
+        frame := ImagePutBuffer({Base64:match[1]})
+        if frame.width != 1280 || frame.height != 720
+            throw Error("LRMCAI 圖片尺寸不符")
+        return frame
+    }
+
+    Request(route,body := "") {
         ; 不經代理、不允許重新導向或自動認證。寫入逾時時不可重送。
         if body != "" {
             current := MPG_ReadRecord(this.record.pid,this.record.path)
@@ -82,18 +105,17 @@ class LrmApi {
         http.SetProxy(1)
         http.SetAutoLogonPolicy(2)
         http.Option[6] := false
-        http.SetTimeouts(500,500,1000,1500)
+        ; 長按 P 的接收時間要包含按住時間，避免正常完成時剛好撞到 1.5 秒逾時。
+        http.SetTimeouts(500,500,1000,(route="vision/screenshot" || route="input/key") ? 3500 : 1500)
         if body != "" {
             http.SetRequestHeader("Content-Type","application/json; charset=utf-8")
             http.Send(body)
         } else
             http.Send()
-        if http.Status != 200 || StrLen(http.ResponseText) > 1048576
+        response := http.ResponseText
+        if http.Status != 200 || StrLen(response) > (route="vision/screenshot" ? 6000000 : 1048576)
             throw Error("LRMCAI 請求失敗")
-        result := LrmJson.Parse(http.ResponseText)
-        if !result["ok"]
-            throw Error("LRMCAI 拒絕請求")
-        return result.Get("data","")
+        return response
     }
     ; 暫停與繼續都不能建立新任務。只在前置狀態相符時發一次，讀回狀態才算成功。
     Control(action) {

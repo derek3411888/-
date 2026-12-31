@@ -158,6 +158,23 @@ label { color: var(--ink); }
 .command-status[data-status="acked"], .settings-status[data-status="acked"], .settings-ack-status.applied, .notice.ok { color: var(--ok); background: var(--ok-tint); border-color: #c5dec9; }
 .command-status[data-status="error"], .command-status[data-status="rejected"], .settings-status[data-status="error"], .settings-status[data-status="rejected"], .settings-ack-status.rejected, .notice.danger, .transport-status.danger { color: var(--danger); background: var(--danger-tint); border-color: #edc4c0; }
 .snapshot-card { overflow: hidden; }
+/* 快照標題隨欄寬換行，保留「立即截圖」與「重讀」各自的完整觸控區。 */
+.snapshot-card .heading-row { flex-wrap: wrap; align-items: center; }
+.snapshot-card .heading-row > div:first-child { flex: 1 1 12rem; }
+.snapshot-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.snapshot-actions button, #rescueActions button { min-height: 44px; padding-inline: 10px; }
+/* 常用按鈕維持原順序，特定遊戲畫面操作依辨識結果增減。 */
+#rescueCard .heading-row { align-items: center; }
+#rescueCard p:empty { display: none; }
+#rescueCard p:last-child { margin-bottom: 0; }
+#rescueTarget { font-weight: 600; }
+#rescueModel, #rescueStatus { font-size: 13px; }
+#rescueTime { font-variant-numeric: tabular-nums; }
+#rescueActions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; margin: 16px 0 10px; }
+#rescueAnalyze { grid-column: 1 / -1; background: var(--accent-tint); border-color: #c4d9f4; }
+#rescueStatus { padding-top: 10px; border-top: 1px solid var(--line); }
+/* 舊快照保留時間與圖像，提供清楚的唯讀提示。 */
+#snapshotMeta.preview-stale { color: var(--warn); font-weight: 600; }
 /* 圖片維持原比例，標記和送出的座標都以實際圖面為準。 */
 .game-frame { position: relative; }
 .game-frame .latest-screenshot { max-height: none; height: auto; border: 0; }

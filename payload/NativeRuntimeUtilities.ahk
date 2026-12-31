@@ -43,7 +43,7 @@ NativeRuntime_SetGameMute(pidCsv, nameCsv, mute := true) {
 }
 
 NativeRuntime_Invoke(operation, requestJson, timeoutMs) {
-    if (operation != "mail" && operation != "audio")
+    if (operation != "mail" && operation != "audio" && operation != "vision")
         return NativeRuntime_Failure(64, "Unknown native utility operation.")
     if (StrLen(requestJson) > 1048576)
         return NativeRuntime_Failure(64, "Native utility request is too large.")
@@ -56,9 +56,10 @@ NativeRuntime_Invoke(operation, requestJson, timeoutMs) {
         return NativeRuntime_Failure(71,
             "A previous native utility I/O operation is still completing.")
 
-    exePath := NativeRuntime_ExecutablePath()
+    ; 辨識程序獨立放置，避免 ONNX Runtime 影響既有 OCR。輸入圖片不經參數或磁碟。
+    exePath := operation = "vision" ? A_ScriptDir "\vision\LrmVision.exe" : NativeRuntime_ExecutablePath()
     if !FileExist(exePath)
-        return NativeRuntime_Failure(71, "RuntimeUtilities.exe was not found.")
+        return NativeRuntime_Failure(71, "Native helper was not found.")
 
     stdinRead := 0
     stdinWrite := 0
@@ -105,7 +106,7 @@ NativeRuntime_Invoke(operation, requestJson, timeoutMs) {
         if !DllCall("Kernel32\CreateProcessW", "Str", exePath, "Ptr", commandBuffer,
             "Ptr", 0, "Ptr", 0, "Int", true, "UInt", 0x08000000,
             "Ptr", 0, "Str", workDir, "Ptr", startupInfo, "Ptr", processInfo, "Int")
-            return NativeRuntime_Failure(71, "Cannot start RuntimeUtilities.exe.")
+            return NativeRuntime_Failure(71, "Cannot start native helper.")
 
         processHandle := NumGet(processInfo, 0, "Ptr")
         threadHandle := NumGet(processInfo, A_PtrSize, "Ptr")

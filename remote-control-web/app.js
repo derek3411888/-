@@ -1,10 +1,9 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-app.js";
 import { attachMaintenanceUI, maintenanceViewModel } from "./game-maintenance-view.js?v=maintenance-preview-v3";
-import { companyView, assertCompanyReady, companyRequestUpdate, companyRequestStatus, directOptions } from "./direct-client.js?v=20261231";
+import { companyView, assertCompanyReady, companyRequestUpdate, companyRequestStatus, directOptions } from "./direct-client.js?v=20261231-rescue";
 import {
   collection,
   doc,
-  getDocs,
   getFirestore,
   onSnapshot,
   query,
@@ -31,7 +30,7 @@ const COMMAND_HISTORY_LIMIT = 30;
 const SETTINGS_SCHEMA_VERSION = 1;
 const SUPPORTED_SERVERS = ["America", "Europe", "Asia", "HMT(HK,MO,TW)", "SEA"];
 const MAX_REMOTE_SERVERS = SUPPORTED_SERVERS.length;
-const WEB_BUILD = "pages-20261231-lrmc";
+const WEB_BUILD = "pages-20261231-rescue";
 
 const app = initializeApp(FIREBASE_CONFIG);
 const db = getFirestore(app);
@@ -67,6 +66,20 @@ const latestScreenshot = document.getElementById("latestScreenshot");
 const snapshotPlaceholder = document.getElementById("snapshotPlaceholder");
 const snapshotMeta = document.getElementById("snapshotMeta");
 const btnRefreshSnapshot = document.getElementById("btnRefreshSnapshot");
+// 僅允許固定動作；裝置可縮減權限，不能透過心跳新增命令或提供輸入參數。
+const rescueLabels = Object.freeze({
+  snapshot: "立即截圖", analyze: "重新辨識", release: "釋放按鍵", activate: "遊戲切至前景",
+  unstick: "自動脫困", teleport: "重新傳送", retry: "重試目前任務", navigate: "重取導航",
+  back: "返回", next: "下一頁", abandon: "放棄挑戰", confirm: "確認",
+});
+// 這些動作只適用於當前辨識出的遊戲頁面，不提供任意按鍵或按住時間。
+const screenActions = new Set(["back", "next", "abandon", "confirm"]);
+const rescueStates = {
+  normal: "進度正常", suspect: "疑似卡住", stuck: "已卡住", unknown: "尚待判斷",
+  inactive: "未執行", unavailable: "無法判斷",
+};
+const rescueButtons = [...document.querySelectorAll("[data-rescue]")];
+const rescueReceipt = document.getElementById("rescueReceipt");
 const runtimeEventsBody = document.getElementById("runtimeEventsBody");
 const runtimeEventsNote = document.getElementById("runtimeEventsNote");
 const recordingStatusBadge = document.getElementById("recordingStatusBadge");
@@ -113,7 +126,6 @@ const btnReloadSettings = document.getElementById("btnReloadSettings");
 const btnSaveSettings = document.getElementById("btnSaveSettings");
 
 let cache = new Map();
-let loadInFlight = false;
 let reconcileInFlightFor = "";
 let sending = false;
 let sendingState = "";
@@ -122,6 +134,8 @@ let renderedScreenshotKey = "";
 let selectedMediaClientId = "";
 let selectedMediaData = null;
 let stopSelectedMediaListener = null;
+// 同裝置手動重讀也會換訂閱，舊回呼不可把上一張圖重新設為可點擊。
+let mediaGeneration = 0;
 let staleCleanupSweepRunning = false;
 let maintenanceNotice = "";
 let activeView = ["overview", "diagnostics", "settings"].includes(location.hash.slice(1))
@@ -263,6 +277,7 @@ function normalizeCommandState(value) {
     state === "STOP" ||
     state === "SWITCH_SERVER" ||
     state === "COMPLETE_SERVER" ||
+    value === "RESCUE" ||
     state === "GAME_TAP" || state === "RESTART_UPDATE"
   ) return state;
   return "UNKNOWN";
@@ -502,6 +517,9 @@ function normalizeHistoryEntry(raw) {
     commandId: String(entry.commandId ?? ""),
     commandNonce: Math.max(0, toInteger(entry.commandNonce, 0)),
     requestedState: normalizeCommandState(entry.requestedState),
+    // 只保留歷史所需的動作名稱，避免將本輪控制憑據寫入命令歷史。
+    ...(entry.requestedState === "RESCUE" && typeof entry.rescueAction === "string" &&
+      Object.hasOwn(rescueLabels, entry.rescueAction) ? { rescueAction: entry.rescueAction } : {}),
     targetServerIndex: Math.max(0, toInteger(entry.targetServerIndex, 0)),
     targetServerName: String(entry.targetServerName ?? "").trim(),
     sentAt: toMillis(entry.sentAt),
@@ -591,11 +609,13 @@ function deriveHistoryEntry(entry, clientData, nowMs = Date.now()) {
     nextStatus = previousStatus;
     nextReason = current.statusReason || "EXACT_ACK";
   } else if (ackStateMatches && ackTargetMatches) {
-    nextStatus = (rejectedResults.has(reportedAckResult) || rejectedBecauseAlreadyCompleted)
+    // 救援不可將遺漏或新版未識別的結果當作已套用。受理後仍須看裝置回報。
+    const rescueUnconfirmed = current.requestedState === "RESCUE" && !["APPLIED", "ACCEPTED"].includes(reportedAckResult);
+    nextStatus = (rescueUnconfirmed || rejectedResults.has(reportedAckResult) || rejectedBecauseAlreadyCompleted)
       ? "REJECTED"
       : "ACKED";
     nextAckAt = reportedAckAt || current.ackAt;
-    nextAckResult = reportedAckResult || "APPLIED";
+    nextAckResult = reportedAckResult || (rescueUnconfirmed ? "UNCONFIRMED" : "APPLIED");
     nextAckDetail = reportedAckDetail;
     nextReason = nextStatus === "REJECTED" ? nextAckResult : "EXACT_ACK";
   } else if (ackNonce > current.commandNonce) {
@@ -610,6 +630,17 @@ function deriveHistoryEntry(entry, clientData, nowMs = Date.now()) {
     } else {
       nextReason = "ACK_TIMEOUT";
     }
+  }
+
+  // 裝置收件後才執行救援。只用相同會話、命令編號與類型的結果更新「待確認」。
+  if (current.requestedState === "RESCUE" && nextStatus === "ACKED" && nextAckResult === "ACCEPTED" &&
+      ackStateMatches && clientData.directSession && clientData.directSession === clientData.directCommandSession &&
+      clientData.rescueResultNonce === current.commandNonce &&
+      ["APPLIED", "UNCONFIRMED"].includes(clientData.rescueResult)) {
+    nextAckResult = clientData.rescueResult;
+    nextStatus = nextAckResult === "APPLIED" ? "ACKED" : "REJECTED";
+    nextAckDetail = String(clientData.rescueDetail || "");
+    nextReason = "RESCUE_RESULT";
   }
 
   const changed =
@@ -667,8 +698,10 @@ function currentMediaData() {
   if (!id || selectedMediaClientId !== id || client?.directControlVersion !== 2 || !isClientOnline(client)
       || !client.effectiveRuntimeDiagnosticsEnabled || !client.directSession || media?.clientUid !== id
       || media.docKind !== "game-window-v2" || media.gameSession !== client.directSession) return null;
-  const age = Date.now() - Number(media.latestScreenshotAt);
-  if (!Number.isFinite(age) || age < -30000 || age > Math.max(180000, Math.min(600, Number(client.effectiveRuntimeDiagnosticsIntervalSec) || 60) * 2500)) return null;
+  // 同輪最後一張安全圖片可以保留作參考，超時後由 tapFrame 禁止點擊。
+  // 仍拒絕無時間、未來時間及非本次遊戲的圖片，不跨裝置、斷線或停用設定顯示。
+  const capturedAt = Number(media.latestScreenshotAt);
+  if (!Number.isSafeInteger(capturedAt) || capturedAt <= 0 || capturedAt > Date.now() + 30000) return null;
   return media;
 }
 
@@ -692,7 +725,7 @@ function setActiveView(view, updateHash = true) {
   if (updateHash && location.hash !== `#${nextView}`) {
     history.replaceState(null, "", `#${nextView}`);
   }
-  startSelectedMediaSubscription(true);
+  startSelectedMediaSubscription();
   renderSelectedClient();
 }
 
@@ -703,6 +736,7 @@ function startSelectedMediaSubscription(force = false) {
   const client = selectedClientData();
   if (activeView !== "overview" || document.hidden || client?.directControlVersion !== 2 ||
       !client.effectiveRuntimeDiagnosticsEnabled || !isClientOnline(client)) {
+    mediaGeneration++;
     if (stopSelectedMediaListener) stopSelectedMediaListener();
     stopSelectedMediaListener = null;
     selectedMediaClientId = "";
@@ -713,28 +747,28 @@ function startSelectedMediaSubscription(force = false) {
   }
   if (!force && id && selectedMediaClientId === id && stopSelectedMediaListener) return;
 
+  const generation = ++mediaGeneration;
   if (stopSelectedMediaListener) stopSelectedMediaListener();
   stopSelectedMediaListener = null;
   selectedMediaClientId = id || "";
   selectedMediaData = null;
   renderedScreenshotKey = "";
 
-  if (!id) {
-    renderSnapshot();
-    return;
-  }
+  // 清空選點和舊畫面再等待新訂閱，避免重讀後沿用同一時間戳的選點。
+  renderSnapshot();
+  if (!id) return;
 
   const mediaRef = doc(db, COLLECTION, `${id}${MEDIA_DOC_SUFFIX}`);
   stopSelectedMediaListener = onSnapshot(
     mediaRef,
     (snap) => {
-      if (pcDropdown.value !== id) return;
+      if (generation !== mediaGeneration || pcDropdown.value !== id) return;
       selectedMediaData = snap.exists() ? snap.data() : null;
       refreshMeta();
       renderSnapshot();
     },
     (e) => {
-      if (pcDropdown.value !== id) return;
+      if (generation !== mediaGeneration || pcDropdown.value !== id) return;
       selectedMediaData = null;
       renderedScreenshotKey = "";
       renderSnapshot();
@@ -764,7 +798,13 @@ function renderFlowServerStatus() {
   const live = document.getElementById("lrmLive");
   const alertBox = document.getElementById("lrmAlert");
   const onlineNow = device && isClientOnline(device);
-  live.textContent = onlineNow && device.lrmProgress ? "LRMCAI · " + device.lrmProgress + " · " + fmtTs(device.lastHeartbeat) : "";
+  // 舊主程式沒有進度欄位；新版在登入階段尚未交接給 LRMCAI 時會回傳空字串。
+  live.textContent = "";
+  if (onlineNow && device.directControlVersion === 2) {
+    if (device.lrmProgress) live.textContent = "LRMCAI · " + device.lrmProgress + " · " + fmtTs(device.lastHeartbeat);
+    else if (!Object.hasOwn(device, "lrmProgress")) live.textContent = "此裝置尚未回報 LRMCAI 進度，需主程式 5.56 以上。下次啟動會檢查更新。";
+    else live.textContent = "等待主腳本交接給 LRMCAI";
+  }
   live.hidden = !live.textContent;
   alertBox.textContent = onlineNow ? [device.lrmBlocked, device.lrmControl?.includes("未確認") ? device.lrmControl : ""].filter(Boolean).join(" · ") : "";
   alertBox.hidden = !alertBox.textContent;
@@ -921,7 +961,7 @@ function renderServerProgress() {
       const currentNote = current
         ? "\n目前正在執行的流程不會立刻被強制中斷；結束後今天不會再跑此伺服器。"
         : "\n今天後續排程將直接略過此伺服器。";
-      if (!confirm(`確定將 ${index}. ${name} 標記為今天已完成？${currentNote}`)) return;
+      if (!confirm(rescueTargetText(data) + "\n\n" + `確定將 ${index}. ${name} 標記為今天已完成？${currentNote}`)) return;
       void sendCommand("COMPLETE_SERVER", { serverIndex: index, serverName: name });
     });
     row.append(nameEl, statusEl, button);
@@ -1162,6 +1202,102 @@ function refreshMeta() {
   }
 }
 
+// 與交易共用同一套檢查。樣本有效期獨立於五分鐘在線門檻，不能用新心跳延長舊判斷。
+function freshRescueSample(data, now = Date.now()) {
+  return Number.isSafeInteger(data.rescueSampleAt) && data.rescueSampleAt <= now + 30000 &&
+    now - data.rescueSampleAt <= 180000;
+}
+
+function rescueBlock(data, action) {
+  if (data.directControlVersion !== 2 || data.rescueSupported !== 1)
+    return "這台電腦尚未回報救援功能，請於下次啟動時更新主程式。";
+  if (!data.directSession || data.uid !== pcDropdown.value || !isClientOnline(data))
+    return "裝置離線或執行階段已變更。";
+  if (!freshRescueSample(data))
+    return "救援資料已過期或時間異常，請等待新回報。";
+  if (typeof data.rescueToken !== "string" || !/^[A-Za-z0-9_-]{1,96}$/.test(data.rescueToken))
+    return "等待裝置確認目前救援目標。";
+  const flow = pageFlow(data);
+  if (flow.reason) return flow.reason;
+  if (flow.pending) return "等待上一筆命令回覆，仍可停止。";
+  if (!action) return "";
+  if (typeof action !== "string" || !Object.hasOwn(rescueLabels, action) || typeof data.rescueActions !== "string" ||
+      !data.rescueActions.split("|").includes(action)) return "目前裝置未開放此操作。";
+  if (data.status !== "RUN" && !(data.status === "PAUSE" && ["snapshot", "analyze"].includes(action)))
+    return "暫停時僅可截圖或重新辨識。";
+  if (action === "snapshot" && !data.effectiveRuntimeDiagnosticsEnabled) return "請先啟用診斷快照。";
+  return "";
+}
+
+function rescueTargetText(data) {
+  const device = [data.displayName, data.computerName].filter(Boolean);
+  const server = data.verifiedServer || (data.currentServer ? data.currentServer + "（待驗服）" : "區服未回報");
+  return [device.length ? [...new Set(device)].join(" / ") : data.uid, server,
+    data.lrmProgress || data.currentStep || "任務未回報"].join(" · ");
+}
+
+function renderRescue() {
+  const data = selectedClientData() || {};
+  const supported = data.directControlVersion === 2 && data.rescueSupported === 1;
+  const online = isClientOnline(data);
+  const visible = supported && online;
+  const reason = !data.uid ? "請先選擇裝置。" : rescueBlock(data);
+  const state = document.getElementById("rescueState");
+  const fresh = visible && freshRescueSample(data);
+  const key = fresh && Object.hasOwn(rescueStates, data.rescueState) ? data.rescueState : "unknown";
+  state.textContent = !data.uid ? "等待裝置" : !online ? "離線" : !supported ? "未支援" :
+    !fresh ? "等待更新" : rescueStates[key];
+  state.className = "badge " + ({ normal: "ok", suspect: "warning", stuck: "danger" }[key] || "");
+  document.getElementById("rescueTarget").textContent = visible ? rescueTargetText(data) : "";
+  document.getElementById("rescueModel").textContent = fresh ? data.rescueModel || "" : "";
+  document.getElementById("rescueTime").textContent = visible && data.rescueSampleAt ?
+    "取樣 " + fmtAge(data.rescueSampleAt) + (data.rescueProgressAt ? " · 最近進展 " + fmtAge(data.rescueProgressAt) : "") : "";
+  document.getElementById("rescueActions").hidden = !supported;
+  document.getElementById("rescueSnapshot").hidden = !supported;
+  const available = typeof data.rescueActions === "string" ? data.rescueActions.split("|") : [];
+  for (const button of rescueButtons) {
+    const action = button.dataset.rescue;
+    if (screenActions.has(action)) button.hidden = !fresh || data.status !== "RUN" || !available.includes(action);
+    const block = reason || rescueBlock(data, action);
+    button.disabled = Boolean(sending || block);
+    button.title = block || "";
+  }
+  document.getElementById("rescueHint").textContent = reason || (sending ? "正在送出命令…" :
+    rescueButtons.every(button => button.disabled) ? "目前裝置未開放救援操作。" :
+    data.status === "PAUSE" ? "暫停中，僅可截圖或重新辨識。" :
+    !data.effectiveRuntimeDiagnosticsEnabled ? "啟用診斷快照後才可立即截圖。" :
+    available.includes("analyze") ? "畫面變了？按「重新辨識」更新可用操作。" : "");
+  // 將最新一次命令與電腦端進度分開，不讓前次成功文字冒充尚在等候的回覆。
+  const status = fresh ? data.rescueStatus || "" : "";
+  const report = document.getElementById("rescueStatus");
+  if (report.textContent !== status) report.textContent = status;
+  const error = commandError?.clientId === pcDropdown.value ? commandError : null;
+  const relevant = sending ? sending.rescueAction : error ? error.rescueAction :
+    data.desiredState === "RESCUE" && data.directCommandSession === data.directSession;
+  rescueReceipt.hidden = !relevant;
+  if (relevant) {
+    const receipt = commandStatusTitle.textContent + " · " + commandStatusDetail.textContent;
+    if (rescueReceipt.textContent !== receipt) rescueReceipt.textContent = receipt;
+    rescueReceipt.dataset.status = commandStatus.dataset.status;
+  }
+}
+
+for (const button of rescueButtons) {
+  button.addEventListener("click", () => {
+    const data = selectedClientData();
+    const action = button.dataset.rescue;
+    if (!data || sending || !action || rescueBlock(data, action)) return renderRescue();
+    // 查詢不改變任務。會影響輸入、焦點或路線的操作一律先展示當下目標。
+    const scope = action === "abandon" ? "只會放棄辨識相符的遊戲內挑戰。無法確認時不執行。" :
+      action === "confirm" ? "只會確認辨識相符的遊戲內挑戰或教學提示。無法確認時不執行。" :
+      "此操作會影響目前遊戲或任務。請先確認沒有人在電腦上操作。";
+    if (!["snapshot", "analyze"].includes(action) &&
+        !confirm("確定要「" + rescueLabels[action] + "」？\n\n" + rescueTargetText(data) +
+          "\n\n" + scope)) return;
+    void sendCommand("RESCUE", { action });
+  });
+}
+
 // 選點只留在瀏覽器。換裝置、換快照或命令競爭時必須重新選取。
 const gameTools = document.getElementById("gameTools");
 const tapPick = document.getElementById("tapPick");
@@ -1170,11 +1306,17 @@ const tapHint = document.getElementById("tapHint");
 const tapMark = document.getElementById("tapMark");
 let aim = null;
 let sentFrame = "";
+function previewReadOnly(client, capturedAt) {
+  // 命令回覆和新圖走不同文件。即使先收到回覆，救援前的圖片仍只能查看。
+  return Date.now() - capturedAt > 180000 ||
+    (client.desiredState === "RESCUE" && client.directCommandSession === client.directSession &&
+      toMillis(client.commandUpdatedAt) >= capturedAt);
+}
 function tapFrame(client, media) {
   if (!client || !media || client.lrmTap !== 1 || client.status !== "RUN" || !client.effectiveRuntimeDiagnosticsEnabled ||
       !pageFlow(client).PAUSE || sending || latestScreenshot.hidden) return "";
   const at = toMillis(media.latestScreenshotAt);
-  if (Date.now() - at > 180000 || Date.now() - at < -30000) return "";
+  if (previewReadOnly(client, at) || Date.now() - at < -30000) return "";
   return [client.uid, client.directSession, at].join(":");
 }
 function showTap(frame) {
@@ -1216,7 +1358,11 @@ tapSend.addEventListener("click", () => {
 });
 
 function renderSnapshot() {
+  // 失效的圖片即使稍後再度出現，也不能恢復先前未送出的選點。
+  const data = currentMediaData();
+  if (!data) showTap("");
   gameTools.hidden = true;
+  snapshotMeta.classList.remove("preview-stale");
   const client = selectedClientData();
   if (!client) {
     btnRefreshSnapshot.disabled = true;
@@ -1229,7 +1375,6 @@ function renderSnapshot() {
     return;
   }
 
-  const data = currentMediaData();
   btnRefreshSnapshot.disabled = client.directControlVersion !== 2 || !isClientOnline(client) || !client.effectiveRuntimeDiagnosticsEnabled;
   if (!data) {
     renderedScreenshotKey = "";
@@ -1238,7 +1383,7 @@ function renderSnapshot() {
     snapshotPlaceholder.hidden = false;
     snapshotPlaceholder.textContent = client.directControlVersion !== 2 ? "裝置更新至 5.50 後才會回傳遊戲畫面。"
       : !client.effectiveRuntimeDiagnosticsEnabled ? "這台電腦已停用診斷快照。"
-        : !isClientOnline(client) ? "裝置離線，已隱藏先前的畫面。" : "等待本輪遊戲主畫面。登入、選單及無法確認身分的畫面不會上傳。";
+        : !isClientOnline(client) ? "裝置離線，已隱藏先前的畫面。" : "等待本輪遊戲畫面。登入、敏感資訊及無法驗證的畫面不會上傳。";
     snapshotMeta.textContent = "只顯示鳴潮視窗，已裁去 UID 區域。";
     return;
   }
@@ -1250,6 +1395,7 @@ function renderSnapshot() {
   const height = toInteger(readField(data, "latestScreenshotHeight", 0), 0);
 
   if (dataUri.length > 140000 || !/^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(dataUri)) {
+    showTap("");
     renderedScreenshotKey = "";
     latestScreenshot.hidden = true;
     latestScreenshot.removeAttribute("src");
@@ -1267,7 +1413,10 @@ function renderSnapshot() {
   latestScreenshot.hidden = false;
   showTap(tapFrame(client, data));
   snapshotPlaceholder.hidden = true;
-  snapshotMeta.textContent = `${fmtTs(capturedAt)}（${fmtAge(capturedAt)}）｜${reason}${width && height ? `｜${width}×${height}` : ""}`;
+  const old = previewReadOnly(client, capturedAt);
+  snapshotMeta.classList.toggle("preview-stale", old);
+  const caption = old ? "上次畫面，僅供查看" : reason;
+  snapshotMeta.textContent = `${caption} · ${fmtTs(capturedAt)}（${fmtAge(capturedAt)}）${width && height ? ` · ${width}×${height}` : ""}`;
 }
 
 const LEGACY_RECORDING_STATES = new Set([
@@ -1408,6 +1557,10 @@ function renderRuntimeEvents() {
 }
 
 function historyStatusLabel(entry) {
+  if (entry.requestedState === "RESCUE") {
+    if (entry.status === "ACKED") return entry.ackResult === "APPLIED" ? "已執行" : "已受理，待確認";
+    if (entry.status === "REJECTED") return "未執行或未確認";
+  }
   if (entry.status === "SUPERSEDED" && entry.statusReason === "STOP_PRIORITY") return "由關閉腳本優先取代";
   if (entry.status === "ACKED" && entry.requestedState === "RESTART_UPDATE" && entry.ackResult === "ACCEPTED") return "已受理／排程中";
   if (entry.status === "ACKED") return "已 ACK";
@@ -1418,6 +1571,7 @@ function historyStatusLabel(entry) {
 }
 
 function historyStatusClass(entry) {
+  if (entry.requestedState === "RESCUE" && entry.status === "ACKED" && entry.ackResult !== "APPLIED") return "waiting";
   if (entry.status === "ACKED" && entry.requestedState === "RESTART_UPDATE" && entry.ackResult === "ACCEPTED") return "waiting";
   if (entry.status === "ACKED") return "acked";
   if (entry.status === "REJECTED") return "rejected";
@@ -1427,6 +1581,10 @@ function historyStatusClass(entry) {
 }
 
 function historyStatusDetail(entry, clientData) {
+  if (entry.requestedState === "RESCUE" && entry.status === "ACKED") {
+    const detail = entry.ackResult === "APPLIED" ? "請核對最新畫面與任務進度。" : "尚未確認完成，請查看救援回報。";
+    return [entry.ackDetail, detail].filter(Boolean).join(" · ");
+  }
   if (entry.status === "ACKED" && entry.requestedState === "RESTART_UPDATE" && entry.ackResult === "ACCEPTED") {
     return `${entry.ackDetail ? `${entry.ackDetail}；` : ""}僅表示已排程，尚未完成；需等待新心跳與版本／流程進度回報確認。`;
   }
@@ -1455,6 +1613,7 @@ function historyStatusDetail(entry, clientData) {
 }
 
 function commandHistoryLabel(entry) {
+  if (entry.requestedState === "RESCUE") return rescueLabels[entry.rescueAction] || "遠端救援";
   if (entry.requestedState === "RESTART_UPDATE") return "重新啟動並更新鋤地流程";
   const target = entry.targetServerName || "未知伺服器";
   const prefix = entry.targetServerIndex > 0 ? `${entry.targetServerIndex}. ` : "";
@@ -1562,6 +1721,11 @@ function renderCommandStatus() {
     return;
   }
 
+  if (latest.requestedState === "RESCUE" && ["ACKED", "REJECTED"].includes(latest.status)) {
+    setCommandStatus(historyStatusClass(latest), commandHistoryLabel(latest) + " · " + historyStatusLabel(latest),
+      historyStatusDetail(latest, data));
+    return;
+  }
   if (latest.status === "ACKED") {
     const resume = resumeProgress(data);
     if (resume && latest.requestedState === "RUN" && latest.commandNonce === data.lastAckNonce) {
@@ -2106,6 +2270,7 @@ function renderSelectedClient() {
     renderHistory();
   }
   renderCommandStatus();
+  renderRescue();
   renderServerProgress();
   renderServerSwitch();
   renderSettingsPage();
@@ -2156,23 +2321,6 @@ async function reconcileClientHistory(id) {
     }
   } finally {
     reconcileInFlightFor = "";
-  }
-}
-
-async function loadClients() {
-  if (loadInFlight) return;
-  loadInFlight = true;
-  try {
-    const snap = await getDocs(clientsQuery);
-    cache.clear();
-    snap.forEach((s) => cache.set(s.id, companyView(s.data())));
-    renderClients();
-    const selectedId = pcDropdown.value;
-    if (selectedId) void reconcileClientHistory(selectedId);
-  } catch (e) {
-    statusMsg.textContent = `讀取失敗：${e.message}`;
-  } finally {
-    loadInFlight = false;
   }
 }
 
@@ -2296,13 +2444,14 @@ async function sendCommand(state, payload = {}) {
   }
 
   // 停止可插隊取代直連命令。舊交易的延遲回覆不得改寫新命令的狀態。
-  const flight = {};
+  const rescueAction = commandState === "RESCUE" ? payload.action : "";
+  const flight = { rescueAction };
   sending = flight;
   sendingState = commandState === "SWITCH_SERVER"
     ? `切換伺服器 → ${requestedServerIndex}. ${requestedServerName}`
     : commandState === "COMPLETE_SERVER"
       ? `標記今日完成 → ${requestedServerIndex}. ${requestedServerName}`
-      : commandState;
+      : rescueAction ? rescueLabels[rescueAction] : commandState;
   commandError = null;
   renderSelectedClient();
 
@@ -2323,11 +2472,21 @@ async function sendCommand(state, payload = {}) {
         if (!data.directSession || data.directSession !== selected.directSession || selected.uid !== id || data.uid !== id)
           throw commandValidationError("STATE_CHANGED", "裝置已重新啟動或目標已變更，請重新確認。");
       }
+      if (commandState === "RESCUE") {
+        // Firestore 交易可能因另一個頁面提交而重試。即使其命令已 ACK，
+        // 也不可將原先的確認套到下一個序號或不同區服／執行階段。
+        const block = rescueBlock(data, rescueAction);
+        if (!rescueAction || block || data.rescueToken !== selected.rescueToken ||
+            data.directCursor !== selected.directCursor || data.currentServer !== selected.currentServer ||
+            data.verifiedServer !== selected.verifiedServer || data.status !== selected.status ||
+            Date.now() - sentAt > ACK_TIMEOUT_MS || !/^\d{13}$/.test(String(sentAt)))
+          throw commandValidationError("STATE_CHANGED", block || "救援目標或命令狀態已變更，請重新確認。");
+      }
       if (commandState === "GAME_TAP") {
         const media = currentMediaData();
         if (!media || data.lrmTap !== 1 || !pageFlow(data).PAUSE || !data.effectiveRuntimeDiagnosticsEnabled ||
             [id, data.directSession, toMillis(media.latestScreenshotAt)].join(":") !== payload.frame ||
-            !/^\d{13}-\d{1,4}-\d{1,4}$/.test(payload.point) || Date.now() - toMillis(media.latestScreenshotAt) > 180000)
+            !/^\d{13}-\d{1,4}-\d{1,4}$/.test(payload.point) || previewReadOnly(data, toMillis(media.latestScreenshotAt)))
           throw commandValidationError("STATE_CHANGED", "畫面已更新，請重新選點。");
       }
       if (commandState === "RESTART_UPDATE") {
@@ -2410,6 +2569,7 @@ async function sendCommand(state, payload = {}) {
         commandId: String(nextNonce),
         commandNonce: nextNonce,
         requestedState: commandState,
+        ...(rescueAction ? { rescueAction } : {}),
         targetServerIndex: requestedServerIndex,
         targetServerName: requestedServerName,
         sentAt,
@@ -2432,6 +2592,8 @@ async function sendCommand(state, payload = {}) {
       transaction.update(ref, {
         desiredState: commandState,
         ...(commandState === "GAME_TAP" ? { directTap: payload.point } : {}),
+        // 時戳與 commandUpdatedAt 完全一致。執行端以本輪狀態及時間拒絕過期或重播。
+        ...(rescueAction ? { directRescue: [rescueAction, data.rescueToken, sentAt].join(":") } : {}),
         nonce: nextNonce,
         // 裝置只接受同一筆交易標記的直連命令，避免重播切換前的指令。
         ...(data.directControlVersion ? { directCommandNonce: nextNonce } : {}),
@@ -2448,6 +2610,7 @@ async function sendCommand(state, payload = {}) {
         data: {
           ...data,
           desiredState: commandState,
+          ...(data.directControlVersion === 2 ? { directCommandSession: data.directSession, directCursor: nextNonce } : {}),
           nonce: nextNonce,
           requestedServerIndex,
           requestedServerName,
@@ -2461,8 +2624,9 @@ async function sendCommand(state, payload = {}) {
     if (sending !== flight) return;
     // 監聽器可能比交易的 Promise 更早收到裝置回覆，不用較舊的快照蓋掉它。
     const observed = cache.get(id);
-    if (!observed || (Number(observed.lastAckNonce || 0) <= Number(result.data.lastAckNonce || 0)
-      && Number(observed.nonce || 0) <= Number(result.data.nonce || 0)
+    if (observed && observed.directSession === result.data.directSession &&
+      (Number(observed.lastAckNonce || 0) <= Number(result.data.lastAckNonce || 0)
+      && Number(observed.nonce || 0) < Number(result.data.nonce || 0)
       && (!result.data.companyRequest || observed.companyReceipt?.id !== result.data.companyRequest.id))) {
       cache.set(id, result.data);
     }
@@ -2470,18 +2634,18 @@ async function sendCommand(state, payload = {}) {
     sendingState = "";
     commandError = null;
     renderSelectedClient();
-    window.setTimeout(() => void loadClients(), 1200);
   } catch (e) {
     if (sending !== flight) return;
     sending = false;
     sendingState = "";
     commandError = {
       clientId: id,
+      rescueAction,
       state: commandState === "SWITCH_SERVER"
         ? `切換伺服器 → ${requestedServerIndex}. ${requestedServerName}`
         : commandState === "COMPLETE_SERVER"
           ? `標記今日完成 → ${requestedServerIndex}. ${requestedServerName}`
-          : commandState,
+          : rescueAction ? rescueLabels[rescueAction] : commandState,
       result: e?.commandResult || "",
       message: e?.message || String(e),
     };
@@ -2492,11 +2656,11 @@ async function sendCommand(state, payload = {}) {
 btnPause.addEventListener("click", () => void sendCommand("PAUSE"));
 btnRun.addEventListener("click", () => void sendCommand("RUN"));
 btnRestart.addEventListener("click", () => {
-  if (!confirm("確定要完整關閉選取裝置的鋤地腳本／遊戲／LRMCAI，再由正式啟動器檢查更新並恢復流程？不會重新啟動 Windows。")) return;
+  if (!confirm(rescueTargetText(selectedClientData()) + "\n\n確定要完整關閉鋤地腳本／遊戲／LRMCAI，再由正式啟動器檢查更新並恢復流程？不會重新啟動 Windows。")) return;
   void sendCommand("RESTART_UPDATE");
 });
 btnStop.addEventListener("click", () => {
-  if (!confirm("確定要停止選取電腦的腳本、遊戲和 LRMCAI？停止後須在電腦上重新開啟腳本。")) return;
+  if (!confirm(rescueTargetText(selectedClientData()) + "\n\n確定要停止這台電腦的腳本、遊戲和 LRMCAI？停止後須在電腦上重新開啟腳本。")) return;
   void sendCommand("STOP");
 });
 btnSwitchServer.addEventListener("click", () => {
@@ -2516,7 +2680,7 @@ btnSwitchServer.addEventListener("click", () => {
     setCommandStatus("rejected", "尚未選擇伺服器", "請先選擇要跳轉的伺服器。");
     return;
   }
-  if (!confirm(`確定要結束目前流程，並跳到 ${serverIndex}. ${serverName}？`)) return;
+  if (!confirm(rescueTargetText(selectedClientData()) + "\n\n" + `確定要結束目前流程，並跳到 ${serverIndex}. ${serverName}？`)) return;
   void sendCommand("SWITCH_SERVER", { serverIndex, serverName });
 });
 pcDropdown.addEventListener("change", () => {
@@ -2526,7 +2690,7 @@ pcDropdown.addEventListener("change", () => {
   settingsPreferEffective = false;
   settingsFormClientId = "";
   settingsFormSourceKey = "";
-  startSelectedMediaSubscription(true);
+  startSelectedMediaSubscription();
   renderSelectedClient();
 
   void reconcileClientHistory(pcDropdown.value);
@@ -2551,7 +2715,7 @@ for (const tab of viewTabs) {
   });
 }
 window.addEventListener("hashchange", () => setActiveView(location.hash.slice(1), false));
-document.addEventListener("visibilitychange", () => startSelectedMediaSubscription(true));
+document.addEventListener("visibilitychange", () => startSelectedMediaSubscription());
 
 
 settingsForm.addEventListener("submit", (event) => void saveRemoteSettings(event));
@@ -2606,6 +2770,7 @@ window.setInterval(() => {
   setButtonsDisabled(sending);
   renderCommandStatus();
   if (activeView === "overview" && !document.hidden) {
+    renderRescue();
     renderSnapshot();
     renderDeviceSummary();
     renderFlowServerStatus();

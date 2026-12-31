@@ -36,6 +36,7 @@
 !/native-helper/MaintenanceNotice.cs
 !/native-helper/MaintenanceWorker.cs
 !/native-helper/RuntimeUtilities.cs
+!/native-helper/LrmVision.cs
 !/payload.zip
 !/payload/0510.png
 !/payload/全自動.ahk
@@ -44,6 +45,9 @@
 !/payload/確認.png
 !/payload/CapsLockGuard.ahk
 !/payload/LrmcApi.ahk
+!/payload/LrmStallPolicy.ahk
+!/payload/LrmScene.ahk
+!/payload/LrmRescue.ahk
 !/payload/FolderPickerHelper.ahk
 !/payload/ForegroundBlockerPolicy.ahk
 !/payload/FreshLaunchIntent.ahk

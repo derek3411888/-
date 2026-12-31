@@ -70,6 +70,7 @@ SetStoreCapsLockMode(false)
 #Include GameMaintenanceHost.ahk
 #Include ManagedProcessGuard.ahk
 #Include LrmcApi.ahk
+#Include LrmRescue.ahk
 #Include GameHotfixRuntime.ahk
 #Include GameAccountLoginRuntime.ahk
 #Include NativeBootstrapAssets.ahk
@@ -99,6 +100,7 @@ global REWARD_LRMCAI_RESTART_COOLDOWN_MS := 15000
 global REWARD_MONITOR_STATE_SECTION := "reward_monitor_runtime"
 global __REWARD_MONITOR_ACTIVE := false
 global LRM_PREVIEW := 0, LRM_LAST_INPUT := -10000, LRM_BLOCKED := "", LRM_CONTROL := ""
+global LRM_RESCUE := LrmRescue()
 global __REWARD_MONITOR_COMPLETION_PENDING := false
 global MAIL_NOTIFY_ENABLED := 1
 global MAIL_SECTION := "mail_notify"
@@ -159,8 +161,8 @@ global WUTHERING_STARTUP_WAIT_SEC := 45
 global WUTHERING_UPDATE_RECOVERY_WAIT_SEC := 300
 global WUTHERING_NO_WINDOW_TOLERANCE := 3
 global WUTHERING_NO_WINDOW_RESTART_SEC := 180
-global PAYLOAD_BUILD_VERSION := "5.56"
-global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.70"
+global PAYLOAD_BUILD_VERSION := "5.57"
+global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.71"
 global LAST_INPUT_ACTIVATION_FAILURE_CODE := ""
 global LAST_INPUT_ACTIVATION_FAILURE_DETAIL := ""
 global SERVER_SCHEDULE_ENABLED := false
@@ -1110,14 +1112,23 @@ OnRemoteControlStateChanged(state, command := "") {
     global REMOTE_STOP_IN_PROGRESS, __REMOTE_WAS_PAUSED, __WAITING_FOR_INTERACTIVE_DESKTOP
     global __RESTART_RECOVERY_WAITING, __RESTART_RECOVERY_RETRY_ID
     global __REWARD_MONITOR_ACTIVE, __REWARD_MONITOR_COMPLETION_PENDING, RC_LRMC_RESUME_STATE
-    ; 每次暫停／停止清掉上次恢復結果，不把舊任務的成功回報帶入新命令。
+    global LRM_PREVIEW, LRM_CONTROL, LRM_RESCUE
+    ; 暫停／停止讓舊圖的點擊授權及上次恢復結果一併失效。
     if state = "PAUSE" || state = "STOP" {
         LRM_PREVIEW := 0, LRM_CONTROL := "", RC_LRMC_RESUME_STATE := ""
     }
     generationNonce := (IsObject(command) && command.HasOwnProp("remoteNonce"))
         ? command.remoteNonce : 0
-    if state = "GAME_TAP"
+    if state = "RESCUE"
+        return LRM_RESCUE.Accept(command)
+    if state = "GAME_TAP" {
+        if LRM_RESCUE.busy || LRM_RESCUE.pending
+            return {code:"BUSY",detail:"救援中，請等最新畫面"}
+        LRM_RESCUE.manualUntil := MonotonicTickMs()+60000
         return LrmManualTap(command)
+    }
+    if state="PAUSE" || state="STOP" || state="RUN"
+        LRM_RESCUE.Cancel()
     if state = "RESTART_UPDATE"
         return PrepareRemoteUpdateRestart(command)
     if (state = "PAUSE")
@@ -1317,56 +1328,47 @@ RemoteRunResumeHookTick(generationNonce := 0) {
     }
 }
 
-; 僅在既有心跳讀取狀態。使用索引和數字，不公開包名、任務名稱、路徑或定位座標。
-LrmProgress() {
-    global __REWARD_MONITOR_ACTIVE, REMOTE_STOP_IN_PROGRESS
-    if !__REWARD_MONITOR_ACTIVE || REMOTE_STOP_IN_PROGRESS
-        return ""
+; 只讀日誌末段，不改動原有的領獎／切服游標。以新鮮、重複的記錄佐證介面與地形卡住，
+; 兩種編碼都取樣，避免 MYTUF 的 CP936 在繁中 Windows 上被當成 UTF-8。
+LrmReadSignals(path) {
+    signal := {unknown:false,flight:false,span:0,progress:false}
+    stream := FileOpen(path,"r")
+    if !IsObject(stream)
+        return signal
     try {
-        status := LrmLocal().Call("run/status")
-        taskState := status["run"], nav := status["nav"], fight := status["combat"]
-        phase := taskState["paused"] ? "已暫停" : !taskState["running"] ? "未執行"
-            : fight["combo_playing"] ? "戰鬥中" : status["flags"]["teleporting"] ? "傳送中"
-            : nav["active"] ? "尋路中" : "執行中"
-        info := phase " · 任務索引 " Integer(taskState["task"]["index"])
-            . " · 輪次 " Integer(taskState["round"]["current"]) "/" Integer(taskState["round"]["total"])
-        if nav["total"] > 0
-            info .= " · 剩餘路點 " Integer(nav["waypoints_left"]) "/" Integer(nav["total"])
-        return info " · 卡住 " Integer(nav["stuck_count"]) " 次"
-    }
-    return "未取得 LRMCAI 狀態"
-}
-
-; 在原有監測迴圈內讀取近期尾端。LRMCAI 在繁中 Windows 仍可寫出 CP936，
-; 因此獨立解碼同一小段原始資料，不改動領獎游標或原日誌編碼。
-LrmStalled(path) {
-    logStream := FileOpen(path,"r")
-    if !IsObject(logStream)
-        return false
-    try {
-        logStream.Pos := Max(0,logStream.Length-16384)
-        bytes := Buffer(16384)
-        size := logStream.RawRead(bytes)
-    } finally logStream.Close()
+        stream.Pos := Max(0,stream.Length-32768)
+        bytes := Buffer(32768)
+        size := stream.RawRead(bytes)
+    } finally stream.Close()
     if !size
-        return false
+        return signal
     for enc in ["UTF-8","CP936"] {
-        count := 0, first := "", last := ""
+        count := 0, flightCount := 0, first := "", latest := "", latestFlight := ""
         for line in StrSplit(StrGet(bytes,size,enc),"`n") {
-            if !IsRecentRewardMonitorLogLine(line,55)
+            if !IsRecentRewardMonitorLogLine(line,60)
                 continue
+            stamp := ExtractLogTimestampToA_NowFormat(line)
             if RegExMatch(line,"未知界面|未知介面") {
-                last := ExtractLogTimestampToA_NowFormat(line)
+                latest := stamp
                 if !count
-                    first := last
+                    first := stamp
                 count++
-            } else if RegExMatch(line,"[寻尋]路|[连連]招|[到抵][达達]|[传傳]送完成")
-                count := 0
+            } else if RegExMatch(line,"起[飞飛]\s*[:：]\s*True.*[暂暫]停YOLO") {
+                flightCount++, latestFlight := stamp
+            } else if RegExMatch(line,"恢[复復]YOLO|落地|[连連]招中|到[达達][终終][点點]|[传傳]送完成|[寻尋]路成功") {
+                count := 0, flightCount := 0
+                if DateDiff(A_Now,stamp,"Seconds") <= 4 && RegExMatch(line,"恢[复復]YOLO|到[达達][终終][点點]|[传傳]送完成")
+                    signal.progress := true
+            }
         }
-        if count >= 6 && DateDiff(last,first,"Seconds") >= 15 && DateDiff(A_Now,last,"Seconds") <= 12
-            return true
+        if count >= 6 && DateDiff(A_Now,latest,"Seconds") <= 12 {
+            signal.span := DateDiff(latest,first,"Seconds")
+            signal.unknown := signal.span >= 15
+        }
+        if flightCount >= 3 && DateDiff(A_Now,latestFlight,"Seconds") <= 12
+            signal.flight := true
     }
-    return false
+    return signal
 }
 
 ; 只承認已知教學頁。文字以完整 Medium 辨識，頁碼再以底部三點交叉核對。
@@ -1427,53 +1429,6 @@ LrmSameView(oldFrame,newFrame,x,y) {
     return true
 }
 
-LrmCheckStall(path) {
-    global LRM_BLOCKED, LRM_PREVIEW, LRM_LAST_INPUT
-    static lastCheck := -10000, attempted := 0
-    if MonotonicTickMs()-lastCheck < 10000
-        return
-    lastCheck := MonotonicTickMs()
-    try {
-        if !LrmStalled(path) {
-            LRM_BLOCKED := "", attempted := 0
-            return
-        }
-        LRM_BLOCKED := "持續遇到未知介面，請檢查最新遊戲畫面"
-        hwnd := GMHost_GetManagedGameHwnd(), identity := GMHost_GameIdentityKey(hwnd)
-        if !LrmInputAllowed(hwnd,identity) || attempted >= 2 || lastCheck-LRM_LAST_INPUT < 10000
-            return
-        frame := CaptureVerifiedGameClient(hwnd)
-        if !IsObject(frame)
-            return
-        lights := LrmDots(frame)
-        if lights != "100" && lights != "010"
-            return
-        roi := frame.Crop(0,Floor(frame.height*0.27),Floor(frame.width*0.55),Floor(frame.height*0.09))
-        png := ImagePutEncodedBuffer({Buffer:roi},"png")
-        page := 0
-        for block in RapidOcr().ocr_from_binary(png,png.Size,0,true)
-            page := Max(page,LrmTutorialPage(block.text,lights))
-        if !page || page <= attempted || !LrmStalled(path) || !LrmInputAllowed(hwnd,identity)
-            return
-        api := LrmInputClient(hwnd,frame)
-        fresh := CaptureVerifiedGameClient(hwnd)
-        if !IsObject(fresh) || LrmDots(fresh) != lights || !LrmSameView(frame,fresh,Round(frame.width*0.18),Round(frame.height*0.32))
-            return
-        previous := Critical("On")
-        try {
-            if !LrmInputAllowed(hwnd,identity) || LRM_LAST_INPUT > lastCheck
-                return
-            attempted := page, LRM_PREVIEW := 0, LRM_LAST_INPUT := MonotonicTickMs()
-            api.Call("input/key",'{"key":"d","action":"tap","hold":0.1}')
-            LRM_BLOCKED := "已嘗試翻過雨幕競速教學，等待遊戲進度"
-            WriteLog("LRMCAI 已接收雨幕競速教學第 " page " 頁翻頁，等待後續進度")
-        } finally Critical(previous)
-    } catch {
-        if LRM_BLOCKED != ""
-            LRM_BLOCKED := "介面仍待確認，請檢查遊戲畫面"
-    }
-}
-
 LrmPoint(value,at,width,height) {
     if !RegExMatch(value,"^(\d{13})-([0-9]{1,4})-([0-9]{1,4})\z",&m) || Integer(m[1]) != at
         return 0
@@ -1493,7 +1448,7 @@ LrmManualTap(command) {
         return reject
     LRM_PREVIEW := 0
     try {
-        current := CaptureVerifiedGameClient(snap.hwnd)
+        current := LrmVerifiedFrame(snap.hwnd)
         api := LrmInputClient(snap.hwnd,current)
         if !LrmSameView(snap.frame,GamePreviewCrop(current),pt.x,pt.y)
             || !LrmInputAllowed(snap.hwnd,snap.identity) || MonotonicTickMs()-snap.tick > 180000
@@ -6541,8 +6496,6 @@ MonitorRewardAndShutdown() {
 
         loop {
             paused := REMOTE_CONTROL_ACTIVE && RC_IsPaused()
-            if !paused && !__REWARD_MONITOR_COMPLETION_PENDING
-                LrmCheckStall(logPath)
             warmupFinished := (MonotonicTickMs() >= warmupDeadline)
 
             if paused {
@@ -6818,6 +6771,10 @@ MonitorRewardAndShutdown() {
                     RC_ReportRuntimeState()
             }
 
+            ; 先採信收尾及重啟訊號，再執行本機觀察。即使服務不可用也保留原監測迴圈。
+            try LRM_RESCUE.Tick(logPath)
+            catch as rescueError
+                WriteLog("救援監測本輪未完成，行號 " rescueError.Line,"INFO")
             if !WaitRewardMonitorForShutdown(REWARD_CHECK_INTERVAL_MS, "收尾監測輪詢間隔") {
                 WriteLog("收尾監測輪詢間隔期間收到停止指令，已提前結束監測", "WARN")
                 return
@@ -6825,6 +6782,7 @@ MonitorRewardAndShutdown() {
         }
     } finally {
         __REWARD_MONITOR_ACTIVE := false
+        LRM_RESCUE.Cancel()
     }
 }
 
@@ -9532,8 +9490,7 @@ ResolveRuntimeDiagnosticsDir() {
 
 StartRuntimeDiagnostics() {
     global RUNTIME_DIAGNOSTICS_ENABLED, RUNTIME_DIAGNOSTICS_INTERVAL_SEC
-    global __RUNTIME_DIAGNOSTICS_ACTIVE, __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK
-    global __WAITING_FOR_INTERACTIVE_DESKTOP
+    global __RUNTIME_DIAGNOSTICS_ACTIVE, __WAITING_FOR_INTERACTIVE_DESKTOP
 
     StopRuntimeDiagnostics()
     if __WAITING_FOR_INTERACTIVE_DESKTOP {
@@ -9563,7 +9520,7 @@ StartRuntimeDiagnostics() {
     }
 
     __RUNTIME_DIAGNOSTICS_ACTIVE := true
-    __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK := 0
+    ; 設定重載不清掉最後送出時間，避免連續切換設定繞過一分鐘限制。
     intervalMs := Max(60000, RUNTIME_DIAGNOSTICS_INTERVAL_SEC * 1000)
     SetTimer(RuntimeSnapshotTick, intervalMs)
     SetTimer(() => CaptureRuntimeSnapshot("啟動／設定完成", false), -800)
@@ -9574,10 +9531,12 @@ StartRuntimeDiagnostics() {
 }
 
 StopRuntimeDiagnostics() {
-    global __RUNTIME_DIAGNOSTICS_ACTIVE
+    global __RUNTIME_DIAGNOSTICS_ACTIVE, LRM_PREVIEW
     __RUNTIME_DIAGNOSTICS_ACTIVE := false
     try SetTimer(RuntimeSnapshotTick, 0)
     try SetTimer(RuntimeErrorSnapshotTick, 0)
+    try SetTimer(RuntimePreviewDue, 0)
+    LRM_PREVIEW := 0
 }
 
 RuntimeSnapshotTick() {
@@ -9648,31 +9607,54 @@ CaptureVerifiedGameClient(hwnd) {
     }
 }
 
+; 僅在同一個已確認的遊戲視窗取不到有效畫面時使用 LRMCAI 內建截圖。
+; 不把一般桌面、本機歷史圖或其他程序當成備援。即使截圖期間遊戲重啟也不沿用。
+LrmVerifiedFrame(hwnd,api := 0) {
+    if !hwnd || GMHost_GetManagedGameHwnd() != hwnd || DllCall("IsIconic","ptr",hwnd)
+        return 0
+    identity := GMHost_GameIdentityKey(hwnd)
+    if !identity
+        return 0
+    frame := CaptureVerifiedGameClient(hwnd)
+    if !LrmRescue.HasPixels(frame) {
+        if !IsObject(api)
+            api := LrmLocal()
+        if !LrmRescue.WindowMatches(api.Call("window"),hwnd)
+            return 0
+        frame := api.GameFrame(hwnd)
+        if !LrmRescue.HasPixels(frame)
+            return 0
+    }
+    return GMHost_GetManagedGameHwnd() = hwnd && GMHost_GameIdentityKey(hwnd) = identity ? frame : 0
+}
+
 GamePreviewCrop(frame) {
     ; 先移除含固定 UID 的整個底部區帶，才允許縮圖或編碼。只傳切下來的新圖。
     return frame.Crop(0,0,frame.width,Floor(frame.height*0.85))
 }
 
-GamePreviewSafeText(blocks) {
-    ; 無辨識結果也略過，不能把 OCR 失敗當作不含個資。
-    if !(blocks is Array) || !blocks.Length
+GamePreviewSafeText(blocks,hasHud := false) {
+    ; 若辨識結果沒有文字，以遊戲 HUD 佐證；異常回傳、完全沒有畫面證據都不公開。
+    ; 讀到文字的選單和教學不必同時命中主畫面模板。任何敏感標記都優先阻擋。
+    if !(blocks is Array)
         return false
-    ; 個人資料、帳號或複製 UID 等畫面可能在其他位置顯示識別碼，整張略過。
     combined := ""
-    for block in blocks {
-        text := RegExReplace(block.text,"\s+","")
-        combined .= text
-        if RegExMatch(text,"i)UID|[0-9]{7,}|[點点][擊击](連接|连接)|密[碼码]|驗證碼|验证码|登[入錄录]|@")
-            return false
-    }
-    ; UID 和數字可能分屬相鄰的辨識框，合併後再檢查一次。
-    return combined != "" && !RegExMatch(combined,"i)UID|[0-9]{7,}")
+    for block in blocks
+        combined .= RegExReplace(block.text,"\s+","")
+    if combined = ""
+        return hasHud
+    ; UID、登入及驗證碼提示可能分散在相鄰文字框，合併後再比對。
+    return !RegExMatch(combined,"i)UID|[0-9]{7,}|[點点][擊击](連接|连接)|密[碼码]|驗證碼|验证码|登[入錄录]|[帳账][號号]|@|password|sign[-_]?in|log[-_]?in|verificationcode")
 }
 
 PublishVerifiedGamePreview() {
     global GM_CONTROLLER, RUN_ID, __RUNTIME_DIAGNOSTICS_ACTIVE, REMOTE_CONTROL_ACTIVE
+    ; 必須寫回 LrmManualTap 讀取的同一份參照，不能在函式內建立同名區域變數。
+    global LRM_PREVIEW, LRM_LAST_INPUT
     global RUNTIME_DIAGNOSTICS_MAX_WIDTH, RUNTIME_DIAGNOSTICS_JPEG_QUALITY
     global __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK, __RESTART_IN_PROGRESS, REMOTE_STOP_IN_PROGRESS
+    ; 換視窗、敏感畫面、上傳失敗時，網頁可以看上一張，但不可拿來繼續操作。
+    LRM_PREVIEW := 0
     if !REMOTE_CONTROL_ACTIVE || !__RUNTIME_DIAGNOSTICS_ACTIVE || !IsObject(GM_CONTROLLER)
         || GM_CONTROLLER.state.phase != "READY" || __RESTART_IN_PROGRESS || REMOTE_STOP_IN_PROGRESS
         return false
@@ -9682,28 +9664,38 @@ PublishVerifiedGamePreview() {
     identity := GMHost_GameIdentityKey(hwnd)
     if !identity
         return false
-    frame := CaptureVerifiedGameClient(hwnd)
+    frame := LrmVerifiedFrame(hwnd)
     if !IsObject(frame) || GMHost_GameIdentityKey(hwnd) != identity
         return false
 
-    ; 持續卡住才允許已驗證遊戲的非 HUD 畫面，仍強制裁切及全幅敏感文字檢查。
+    ; 同一張遊戲影像先裁掉下方兩角，再辨識、壓縮和保存點擊參照圖。
     capturedTick := MonotonicTickMs(), capturedAt := RC_UnixMs()
-    normalized := frame.width = 1280 && frame.height = 720 ? frame
-        : ImagePutBuffer({Buffer:frame,scale:[1280,720]})
-    hud := normalized.Crop(780,580,500,140)
-    if LRM_BLOCKED = "" && !IsValidImagePutSearchHit(hud.ImageSearch(A_ScriptDir "\icon_main.png",100),hud)
-        return false
     safe := GamePreviewCrop(frame)
     png := ImagePutEncodedBuffer({Buffer:safe},"png")
     if !IsObject(GM_CONTROLLER.ocrEngine)
         GM_CONTROLLER.ocrEngine := RapidOcr()
-    if !GamePreviewSafeText(GM_CONTROLLER.ocrEngine.ocr_from_binary(png,png.Size,0,true))
+    blocks := GM_CONTROLLER.ocrEngine.ocr_from_binary(png,png.Size,0,true)
+    hasHud := false
+    if blocks is Array && !blocks.Length {
+        ; 沒有文字才在本機比對原圖的主畫面圖示。下方區帶不進入 JPEG 或點擊座標。
+        normalized := frame.width = 1280 && frame.height = 720 ? frame
+            : ImagePutBuffer({Buffer:frame,scale:[1280,720]})
+        hud := normalized.Crop(780,580,500,140)
+        hasHud := IsValidImagePutSearchHit(hud.ImageSearch(A_ScriptDir "\icon_main.png",100),hud)
+    }
+    if !GamePreviewSafeText(blocks,hasHud) {
+        WriteLog("網頁遊戲圖略過：" (blocks is Array && !blocks.Length ? "無文字且無法確認 HUD" : "敏感畫面或辨識異常"),"INFO")
         return false
-    for width in [Min(safe.width,RUNTIME_DIAGNOSTICS_MAX_WIDTH,640),400] {
+    }
+    ; 壓低兩個常開頁面的最壞出口流量，保留觸控座標比例。畫面太複雜時逐級縮小。
+    maxWidth := Min(safe.width,RUNTIME_DIAGNOSTICS_MAX_WIDTH,640)
+    for width in [maxWidth,480,360,280] {
+        if A_Index > 1 && width >= maxWidth
+            continue
         height := Round(safe.height*width/safe.width)
         jpeg := ImagePutBase64({Buffer:safe,scale:[width,height]},"jpg",
             A_Index=1 ? RUNTIME_DIAGNOSTICS_JPEG_QUALITY : 30)
-        if StrLen(jpeg) > 130000
+        if StrLen(jpeg) > 46000
             continue
         if !__RUNTIME_DIAGNOSTICS_ACTIVE || GMHost_GameIdentityKey(hwnd) != identity
             || GM_CONTROLLER.state.phase != "READY" || __RESTART_IN_PROGRESS || REMOTE_STOP_IN_PROGRESS
@@ -9711,19 +9703,56 @@ PublishVerifiedGamePreview() {
         __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK := MonotonicTickMs()
         if !RC_PublishRuntimeSnapshot("data:image/jpeg;base64," jpeg,capturedAt,"",width,height,"INFO",RUN_ID)
             return false
-        if LRM_LAST_INPUT < capturedTick && GMHost_GameIdentityKey(hwnd) = identity
+        ; 上傳過程可能收到暫停、停用診斷或換窗，因此送出後仍要確認操作條件。
+        if LRM_LAST_INPUT < capturedTick && __RUNTIME_DIAGNOSTICS_ACTIVE && LrmInputAllowed(hwnd,identity)
             LRM_PREVIEW := {frame:safe,at:capturedAt,tick:capturedTick,hwnd:hwnd,identity:identity}
         return true
     }
     return false
 }
 
+; 桌面存檔及遊戲上傳各自處理錯誤。錯誤截圖與定時截圖共用一個補拍計時器，
+; 若上次 OCR 花了數秒，僅等待剩餘冷卻，屆時重新拍攝，絕不補送舊畫面。
+RuntimePreviewDue(force := false) {
+    global __RUNTIME_DIAGNOSTICS_ACTIVE, __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK, REMOTE_CONTROL_ACTIVE
+    static busy := false
+    if !__RUNTIME_DIAGNOSTICS_ACTIVE || !REMOTE_CONTROL_ACTIVE || RCSH_TRANSPORT != "firestore" || busy
+        return false
+    if !force && __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK > 0 {
+        remaining := 60000 - (MonotonicTickMs() - __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK)
+        if remaining > 0 {
+            SetTimer(RuntimePreviewDue,-remaining)
+            return
+        }
+    }
+    busy := true
+    try {
+        SetTimer(RuntimePreviewDue,0)
+        return PublishVerifiedGamePreview()
+    } catch {
+        WriteLog("網頁遊戲圖擷取或上傳失敗，等待下次取樣","INFO")
+        return false
+    } finally {
+        busy := false
+    }
+}
+
+; 真正重拍與網頁重新訂閱分開。每一小時最多十二次額外請求，每次僅一張。
+LrmImmediateSnapshot() {
+    static requests := []
+    now := MonotonicTickMs()
+    while requests.Length && now-requests[1] >= 3600000
+        requests.RemoveAt(1)
+    if requests.Length >= 12 || (requests.Length && now-requests[-1] < 10000)
+        return false
+    requests.Push(now)
+    return RuntimePreviewDue(true)
+}
+
 CaptureRuntimeSnapshot(reason := "定時快照", preserveErrorCopy := false) {
     global __RUNTIME_DIAGNOSTICS_ACTIVE, __RUNTIME_SNAPSHOT_BUSY
     global __RUNTIME_LAST_ERROR_SNAPSHOT_TICK, RUNTIME_DIAGNOSTICS_ERROR_KEEP_COUNT
-    global __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK
     global RUNTIME_DIAGNOSTICS_MAX_WIDTH, RUNTIME_DIAGNOSTICS_JPEG_QUALITY
-    global REMOTE_CONTROL_ACTIVE
 
     if !__RUNTIME_DIAGNOSTICS_ACTIVE || __RUNTIME_SNAPSHOT_BUSY
         return false
@@ -9753,21 +9782,15 @@ CaptureRuntimeSnapshot(reason := "定時快照", preserveErrorCopy := false) {
             PruneRuntimeDiagnosticScreenshots(RUNTIME_DIAGNOSTICS_ERROR_KEEP_COUNT)
         }
 
-        ; 本機錯誤圖可即時保存，但 Firestore 截圖最多每 60 秒寫一次，
-        ; 避免錯誤連發時消耗免費寫入與對外流量額度。
-        canPublishRemote := (__RUNTIME_LAST_REMOTE_SNAPSHOT_TICK <= 0
-            || MonotonicTickMs() - __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK >= 60000)
-        ; 桌面診斷圖只保留在本機；網頁不會讀取或轉送 latest.jpg。
-        if REMOTE_CONTROL_ACTIVE && canPublishRemote && RCSH_TRANSPORT = "firestore"
-            PublishVerifiedGamePreview()
         return true
     } catch as e {
         ; 這裡不能使用 WARN，否則截圖失敗會再次排程錯誤截圖。
         WriteLog("即時診斷截圖失敗: " e.Message, "INFO")
         return false
     } finally {
-        __RUNTIME_SNAPSHOT_BUSY := false
         try FileDelete(tempPath)
+        __RUNTIME_SNAPSHOT_BUSY := false
+        RuntimePreviewDue()
 
     }
 }

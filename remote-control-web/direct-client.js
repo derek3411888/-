@@ -11,6 +11,9 @@ const directSettings = [
   ...Object.keys(directOptions),
 ];
 const directStatus = [
+  // 救援權限只採用本輪心跳的明確宣告；不從版本號、頂層命令或歷史推測。
+  "rescueSupported", "rescueState", "rescueStatus", "rescueModel", "rescueToken", "rescueActions",
+  "rescueSampleAt", "rescueProgressAt", "rescueResultNonce", "rescueResult", "rescueDetail",
   "schemaVersion", "displayName", "remoteRestartSupported", "remoteRestartVersion",
   "currentStep", "currentStepLevel", "currentStepDetail", "lrmcResumeState", "lrmProgress", "lrmBlocked", "lrmControl", "lrmTap", "currentServer", "currentServerLabel",
   "currentServerIndex", "currentServerTotal", "verifiedServer", "serverScheduleEnabled", "serverScheduleJson",

@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#f5f5f7" />
   <meta name="color-scheme" content="light" />
   <title>AHK 遠端控制台</title>
-  <link rel="stylesheet" href="styles.css?v=20261231-lrmc" />
+  <link rel="stylesheet" href="styles.css?v=20261231-rescue" />
 </head>
 <body class="apple-ui">
   <a class="skip-link" href="#mainContent">跳到主要內容</a>
@@ -121,7 +121,11 @@
                 <h2 id="snapshotTitle">鳴潮遊戲畫面</h2>
                 <p id="snapshotMeta" class="sub">尚未收到快照。</p>
               </div>
-              <button id="btnRefreshSnapshot" type="button">立即重讀</button>
+              <!-- 重讀只讀取現有圖片。立即截圖需電腦端確認支援，仍須通過遊戲畫面安全檢查。 -->
+              <div class="snapshot-actions">
+                <button id="rescueSnapshot" data-rescue="snapshot" class="ok" type="button" disabled hidden>立即截圖</button>
+                <button id="btnRefreshSnapshot" type="button" title="重新讀取裝置已上傳的快照">重讀已上傳畫面</button>
+              </div>
             </div>
             <div id="snapshotPlaceholder" class="snapshot-placeholder">只顯示本輪驗證通過且已裁去 UID 區域的遊戲畫面。</div>
             <div class="game-frame">
@@ -133,6 +137,33 @@
               <button id="tapSend" class="ok" type="button" hidden>確認點擊一次</button>
               <span id="tapHint" class="sub" role="status"></span>
             </div>
+          </section>
+          <!-- 狀態、控制及回覆相鄰，手機不必捲回流程控制區核對命令。 -->
+          <section id="rescueCard" class="card" aria-labelledby="rescueTitle">
+            <div class="heading-row">
+              <h2 id="rescueTitle">遠端救援</h2>
+              <span id="rescueState" class="badge">等待裝置</span>
+            </div>
+            <p id="rescueTarget"></p>
+            <p id="rescueModel"></p>
+            <p id="rescueTime" class="sub"></p>
+            <div id="rescueActions" hidden>
+              <button id="rescueAnalyze" data-rescue="analyze" class="info" type="button" disabled>重新辨識</button>
+              <!-- 特定畫面才提供操作；按鍵、長按時機與最終辨識均由電腦端決定。 -->
+              <button id="rescueBack" data-rescue="back" class="info" type="button" disabled hidden>返回</button>
+              <button id="rescueNext" data-rescue="next" class="info" type="button" disabled hidden>下一頁</button>
+              <button id="rescueAbandon" data-rescue="abandon" class="danger" type="button" disabled hidden>放棄挑戰</button>
+              <button id="rescueConfirm" data-rescue="confirm" class="info" type="button" disabled hidden>確認</button>
+              <button id="rescueActivate" data-rescue="activate" type="button" disabled>遊戲切至前景</button>
+              <button id="rescueRelease" data-rescue="release" type="button" disabled>釋放按鍵</button>
+              <button id="rescueUnstick" data-rescue="unstick" type="button" disabled>自動脫困</button>
+              <button id="rescueNavigate" data-rescue="navigate" type="button" disabled>重取導航</button>
+              <button id="rescueTeleport" data-rescue="teleport" type="button" disabled>重新傳送</button>
+              <button id="rescueRetry" data-rescue="retry" type="button" disabled>重試目前任務</button>
+            </div>
+            <p id="rescueHint" class="sub"></p>
+            <p id="rescueStatus" role="status"></p>
+            <p id="rescueReceipt" class="command-status" role="status" hidden></p>
           </section>
           <section id="gameMaintenanceCard" class="card game-maintenance" aria-label="版本維護狀態" hidden></section>
         </div>
@@ -312,6 +343,6 @@
     </div>
   </main>
 
-    <script type="module" src="app.js?v=pages-20261231-lrmc"></script>
+    <script type="module" src="app.js?v=pages-20261231-rescue"></script>
 </body>
 </html>
