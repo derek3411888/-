@@ -43,6 +43,7 @@
 !/payload/開啟LRMC.ahk
 !/payload/確認.png
 !/payload/CapsLockGuard.ahk
+!/payload/LrmcApi.ahk
 !/payload/FolderPickerHelper.ahk
 !/payload/ForegroundBlockerPolicy.ahk
 !/payload/FreshLaunchIntent.ahk

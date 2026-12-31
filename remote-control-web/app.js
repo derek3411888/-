@@ -1,6 +1,6 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-app.js";
 import { attachMaintenanceUI, maintenanceViewModel } from "./game-maintenance-view.js?v=maintenance-preview-v3";
-import { companyView, assertCompanyReady, companyRequestUpdate, companyRequestStatus, directOptions } from "./direct-client.js?v=1";
+import { companyView, assertCompanyReady, companyRequestUpdate, companyRequestStatus, directOptions } from "./direct-client.js?v=20261231";
 import {
   collection,
   doc,
@@ -31,7 +31,7 @@ const COMMAND_HISTORY_LIMIT = 30;
 const SETTINGS_SCHEMA_VERSION = 1;
 const SUPPORTED_SERVERS = ["America", "Europe", "Asia", "HMT(HK,MO,TW)", "SEA"];
 const MAX_REMOTE_SERVERS = SUPPORTED_SERVERS.length;
-const WEB_BUILD = "pages-20261230-1";
+const WEB_BUILD = "pages-20261231-lrmc";
 
 const app = initializeApp(FIREBASE_CONFIG);
 const db = getFirestore(app);
@@ -263,7 +263,7 @@ function normalizeCommandState(value) {
     state === "STOP" ||
     state === "SWITCH_SERVER" ||
     state === "COMPLETE_SERVER" ||
-    state === "RESTART_UPDATE"
+    state === "GAME_TAP" || state === "RESTART_UPDATE"
   ) return state;
   return "UNKNOWN";
 }
@@ -749,16 +749,25 @@ function resumeProgress(data) {
   if (data?.directControlVersion !== 2 || data.status !== "RUN" || data.desiredState !== "RUN" ||
       !data.directSession || data.directSession !== data.directCommandSession) return null;
   switch (data.lrmcResumeState) {
-    case "CHECKING": return { label: "正在恢復", kind: "waiting", detail: "已收到開始命令，正在確認遊戲主畫面。" };
+    case "CHECKING": return { label: "正在恢復", kind: "waiting", detail: "已收到繼續命令，正在核對 LRMCAI 狀態。" };
     case "SENT": return { label: "等待任務啟動", kind: "waiting", detail: "已送出 Ctrl+F1，正在確認 LRMCAI 是否開始執行。" };
-    case "ACTIVE": return { label: "LRMCAI 已恢復", kind: "acked", detail: "已在送鍵後的日誌確認任務活動。" };
-    case "FAILED": return { label: "未恢復執行", kind: "rejected", detail: "未送出啟動快捷鍵。請確認遊戲與 LRMCAI 畫面，暫停後再按開始。" };
+    case "ACTIVE": return { label: "LRMCAI 已恢復", kind: "acked", detail: "已確認 LRMCAI 執行中且未暫停。" };
+    case "FAILED": return { label: "未恢復執行", kind: "rejected", detail: "未能確認 LRMCAI 已繼續，請檢查最新狀態。" };
     case "UNCONFIRMED": return { label: "尚未確認恢復", kind: "rejected", detail: "未確認新的任務活動，請先檢查 LRMCAI 狀態，避免重複啟動。" };
     default: return null;
   }
 }
 
 function renderFlowServerStatus() {
+  // 沿用原本的裝置訂閱與心跳時間，離線即隱藏快取的任務資料。
+  const device = selectedClientData();
+  const live = document.getElementById("lrmLive");
+  const alertBox = document.getElementById("lrmAlert");
+  const onlineNow = device && isClientOnline(device);
+  live.textContent = onlineNow && device.lrmProgress ? "LRMCAI · " + device.lrmProgress + " · " + fmtTs(device.lastHeartbeat) : "";
+  live.hidden = !live.textContent;
+  alertBox.textContent = onlineNow ? [device.lrmBlocked, device.lrmControl?.includes("未確認") ? device.lrmControl : ""].filter(Boolean).join(" · ") : "";
+  alertBox.hidden = !alertBox.textContent;
   const data = selectedClientData();
   const verified = document.getElementById("verifiedServer");
   verified.hidden = !data?.currentServer || data.directControlVersion !== 2;
@@ -1153,7 +1162,61 @@ function refreshMeta() {
   }
 }
 
+// 選點只留在瀏覽器。換裝置、換快照或命令競爭時必須重新選取。
+const gameTools = document.getElementById("gameTools");
+const tapPick = document.getElementById("tapPick");
+const tapSend = document.getElementById("tapSend");
+const tapHint = document.getElementById("tapHint");
+const tapMark = document.getElementById("tapMark");
+let aim = null;
+let sentFrame = "";
+function tapFrame(client, media) {
+  if (!client || !media || client.lrmTap !== 1 || client.status !== "RUN" || !client.effectiveRuntimeDiagnosticsEnabled ||
+      !pageFlow(client).PAUSE || sending || latestScreenshot.hidden) return "";
+  const at = toMillis(media.latestScreenshotAt);
+  if (Date.now() - at > 180000 || Date.now() - at < -30000) return "";
+  return [client.uid, client.directSession, at].join(":");
+}
+function showTap(frame) {
+  if (!frame || aim?.frame !== frame) aim = null;
+  gameTools.hidden = !frame;
+  tapPick.disabled = frame === sentFrame;
+  latestScreenshot.classList.toggle("aiming", !!aim);
+  tapPick.textContent = aim ? "取消選點" : "指定點擊位置";
+  tapMark.hidden = tapSend.hidden = !aim?.point;
+  tapHint.textContent = frame === sentFrame ? "已送出，等待新畫面" : aim?.point ? "請核對藍圈位置再確認" :
+    aim ? "點選遊戲畫面中的按鈕" : "僅操作這張畫面，畫面改變時取消";
+}
+tapPick.addEventListener("click", () => {
+  const frame = tapFrame(selectedClientData(), currentMediaData());
+  aim = !aim && frame ? { frame } : null;
+  showTap(frame);
+});
+latestScreenshot.addEventListener("click", (event) => {
+  const media = currentMediaData();
+  const frame = tapFrame(selectedClientData(), media);
+  if (!frame || aim?.frame !== frame || !latestScreenshot.complete || !latestScreenshot.naturalWidth) return showTap(frame);
+  const rect = latestScreenshot.getBoundingClientRect();
+  const x = Math.floor(10000 * (event.clientX - rect.left) / rect.width);
+  const y = Math.floor(10000 * (event.clientY - rect.top) / rect.height);
+  if (![x,y].every(v => Number.isInteger(v) && v >= 0 && v < 10000)) return;
+  aim.point = [toMillis(media.latestScreenshotAt), x, y].join("-");
+  tapMark.style.left = x / 100 + "%";
+  tapMark.style.top = y / 100 + "%";
+  showTap(frame);
+});
+tapSend.addEventListener("click", () => {
+  const frame = tapFrame(selectedClientData(), currentMediaData());
+  if (!frame || frame === sentFrame || aim?.frame !== frame || !aim.point) return showTap(frame);
+  const point = aim.point;
+  sentFrame = frame;
+  aim = null;
+  showTap(frame);
+  void sendCommand("GAME_TAP", { point, frame });
+});
+
 function renderSnapshot() {
+  gameTools.hidden = true;
   const client = selectedClientData();
   if (!client) {
     btnRefreshSnapshot.disabled = true;
@@ -1202,6 +1265,7 @@ function renderSnapshot() {
     renderedScreenshotKey = nextKey;
   }
   latestScreenshot.hidden = false;
+  showTap(tapFrame(client, data));
   snapshotPlaceholder.hidden = true;
   snapshotMeta.textContent = `${fmtTs(capturedAt)}（${fmtAge(capturedAt)}）｜${reason}${width && height ? `｜${width}×${height}` : ""}`;
 }
@@ -1396,7 +1460,7 @@ function commandHistoryLabel(entry) {
   const prefix = entry.targetServerIndex > 0 ? `${entry.targetServerIndex}. ` : "";
   if (entry.requestedState === "SWITCH_SERVER") return `切換伺服器 → ${prefix}${target}`;
   if (entry.requestedState === "COMPLETE_SERVER") return `標記今日完成 → ${prefix}${target}`;
-  return { RUN: "開始", PAUSE: "暫停", STOP: "停止" }[entry.requestedState] || entry.requestedState;
+  return { RUN: "繼續", PAUSE: "暫停", STOP: "停止", GAME_TAP: "遊戲畫面點擊" }[entry.requestedState] || entry.requestedState;
 }
 
 function renderHistory() {
@@ -1453,7 +1517,7 @@ function setCommandStatus(kind, title, detail) {
 
 function renderCommandStatus() {
   if (sending) {
-    const action = { RUN: "開始", PAUSE: "暫停", STOP: "停止" }[sendingState] || sendingState;
+    const action = { RUN: "繼續", PAUSE: "暫停", STOP: "停止", GAME_TAP: "遊戲畫面點擊" }[sendingState] || sendingState;
     setCommandStatus("sending", "正在送出「" + action + "」…", "等待裝置回覆。");
     return;
   }
@@ -1494,7 +1558,7 @@ function renderCommandStatus() {
   if (companyStatus) { setCommandStatus(companyStatus.state, companyStatus.title, companyStatus.detail); return; }
   const latest = deriveCommandHistory(data)[0];
   if (!latest) {
-    setCommandStatus("idle", flow.RUN ? "腳本已暫停" : "腳本執行中", flow.RUN ? "按「開始」繼續。" : "按「暫停」可稍後繼續。");
+    setCommandStatus("idle", flow.RUN ? "腳本已暫停" : "腳本執行中", flow.RUN ? "按「繼續」接回原任務。" : "按「暫停」可稍後繼續。");
     return;
   }
 
@@ -2259,6 +2323,13 @@ async function sendCommand(state, payload = {}) {
         if (!data.directSession || data.directSession !== selected.directSession || selected.uid !== id || data.uid !== id)
           throw commandValidationError("STATE_CHANGED", "裝置已重新啟動或目標已變更，請重新確認。");
       }
+      if (commandState === "GAME_TAP") {
+        const media = currentMediaData();
+        if (!media || data.lrmTap !== 1 || !pageFlow(data).PAUSE || !data.effectiveRuntimeDiagnosticsEnabled ||
+            [id, data.directSession, toMillis(media.latestScreenshotAt)].join(":") !== payload.frame ||
+            !/^\d{13}-\d{1,4}-\d{1,4}$/.test(payload.point) || Date.now() - toMillis(media.latestScreenshotAt) > 180000)
+          throw commandValidationError("STATE_CHANGED", "畫面已更新，請重新選點。");
+      }
       if (commandState === "RESTART_UPDATE") {
         if (!supportsRemoteRestart(data)) {
           throw commandValidationError("UNSUPPORTED_CLIENT", "執行端尚未回報安全重新啟動能力，請先更新 Payload。");
@@ -2360,6 +2431,7 @@ async function sendCommand(state, payload = {}) {
       // 避免 AHK REST 端的欄位 regex 誤抓巢狀資料。
       transaction.update(ref, {
         desiredState: commandState,
+        ...(commandState === "GAME_TAP" ? { directTap: payload.point } : {}),
         nonce: nextNonce,
         // 裝置只接受同一筆交易標記的直連命令，避免重播切換前的指令。
         ...(data.directControlVersion ? { directCommandNonce: nextNonce } : {}),

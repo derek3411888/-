@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#f5f5f7" />
   <meta name="color-scheme" content="light" />
   <title>AHK 遠端控制台</title>
-  <link rel="stylesheet" href="styles.css?v=20261227-console-1" />
+  <link rel="stylesheet" href="styles.css?v=20261231-lrmc" />
 </head>
 <body class="apple-ui">
   <a class="skip-link" href="#mainContent">跳到主要內容</a>
@@ -57,7 +57,7 @@
         <section class="card control-card" id="controlCard">
           <div class="section-heading">
             <h2>流程控制</h2>
-            <p class="sub">開始只會恢復已暫停的腳本。停止後需在電腦上重新開啟。</p>
+            <p class="sub">繼續會接回暫停中的任務。停止會關閉遊戲、LRMCAI 和腳本。</p>
           </div>
 
           <div id="flowServerCard" class="flow-server-card" data-state="idle" aria-live="polite">
@@ -68,11 +68,13 @@
             <strong id="currentFlowServer">尚未取得流程資料</strong>
             <p id="verifiedServer" class="verified-server" hidden></p>
             <p id="currentFlowStep">選擇裝置後會顯示目前步驟。</p>
+            <p id="lrmLive" class="lrm-live" hidden></p>
+            <p id="lrmAlert" class="lrm-alert" role="status" hidden></p>
             <p id="serverSwitchNotifyStatus" class="flow-server-notify"></p>
           </div>
 
           <div class="button-row control-actions">
-            <button id="btnRun" class="ok" type="button" disabled>開始</button>
+            <button id="btnRun" class="ok" type="button" disabled>繼續</button>
             <button id="btnPause" class="warn" type="button" disabled>暫停</button>
             <button id="btnStop" class="danger" type="button" disabled>停止</button>
           </div>
@@ -122,7 +124,15 @@
               <button id="btnRefreshSnapshot" type="button">立即重讀</button>
             </div>
             <div id="snapshotPlaceholder" class="snapshot-placeholder">只顯示本輪驗證通過且已裁去 UID 區域的遊戲畫面。</div>
-            <img id="latestScreenshot" class="latest-screenshot" alt="裝置最新執行畫面" hidden />
+            <div class="game-frame">
+              <img id="latestScreenshot" class="latest-screenshot" alt="裝置最新執行畫面" hidden />
+              <span id="tapMark" hidden aria-hidden="true"></span>
+            </div>
+            <div id="gameTools" class="button-row" hidden>
+              <button id="tapPick" type="button">指定點擊位置</button>
+              <button id="tapSend" class="ok" type="button" hidden>確認點擊一次</button>
+              <span id="tapHint" class="sub" role="status"></span>
+            </div>
           </section>
           <section id="gameMaintenanceCard" class="card game-maintenance" aria-label="版本維護狀態" hidden></section>
         </div>
@@ -302,6 +312,6 @@
     </div>
   </main>
 
-    <script type="module" src="app.js?v=pages-20261230-1"></script>
+    <script type="module" src="app.js?v=pages-20261231-lrmc"></script>
 </body>
 </html>

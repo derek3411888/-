@@ -158,6 +158,15 @@ label { color: var(--ink); }
 .command-status[data-status="acked"], .settings-status[data-status="acked"], .settings-ack-status.applied, .notice.ok { color: var(--ok); background: var(--ok-tint); border-color: #c5dec9; }
 .command-status[data-status="error"], .command-status[data-status="rejected"], .settings-status[data-status="error"], .settings-status[data-status="rejected"], .settings-ack-status.rejected, .notice.danger, .transport-status.danger { color: var(--danger); background: var(--danger-tint); border-color: #edc4c0; }
 .snapshot-card { overflow: hidden; }
+/* 圖片維持原比例，標記和送出的座標都以實際圖面為準。 */
+.game-frame { position: relative; }
+.game-frame .latest-screenshot { max-height: none; height: auto; border: 0; }
+.game-frame .aiming { cursor: crosshair; outline: 2px solid var(--accent); }
+#tapMark { position: absolute; width: 22px; height: 22px; border: 3px solid white; border-radius: 50%; transform: translate(-50%, -50%); box-shadow: 0 0 0 3px var(--accent), 0 1px 8px black; pointer-events: none; }
+#gameTools { margin-top: 12px; align-items: center; flex-wrap: wrap; }
+#lrmLive, #lrmAlert { padding: 9px 12px; border-radius: 10px; font-size: 14px; line-height: 1.55; }
+#lrmLive { color: var(--accent); background: var(--accent-tint); font-variant-numeric: tabular-nums; }
+#lrmAlert { color: var(--warn); background: var(--warn-tint); }
 .snapshot-placeholder, .empty { display: grid; place-items: center; min-height: 240px; padding: 30px; border: 1px dashed #d5d5dd; border-radius: 12px; color: var(--muted); background: #fafafb; font-size: 12px; text-align: center; }
 .latest-screenshot, #snapshotImage { display: block; width: 100%; max-height: 620px; object-fit: contain; border: 1px solid var(--line); border-radius: 10px; background: #f2f2f5; }
 video { display: block; width: 100%; max-height: 70vh; margin-top: 16px; border-radius: 12px; background: #17171a; }

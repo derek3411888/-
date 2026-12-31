@@ -7,6 +7,7 @@ SetWorkingDir A_ScriptDir
 #Include LogManager.ahk
 #Include RuntimeFilePaths.ahk
 #Include ManagedProcessGuard.ahk
+#Include LrmcApi.ahk
 #Include CapsLockGuard.ahk
 SetStoreCapsLockMode(false)
 
@@ -715,6 +716,22 @@ if (HOTKEY_MODE) {
     WriteStep("接續模式降級", "改走一般 OCR『副本』流程", "WARN")
     SetLrmcRunState(false, "", "resume 失敗，降級一般模式")
     HOTKEY_MODE := false
+}
+
+; 全新執行才從工具列第一包開始。舊版完全沒有 API 時才保留原本入口；
+; 一旦可能已送出選包或啟動要求，絕不再按快捷鍵，以免重複執行。
+SplitPath LRMC_PROCESS_RECORD.path,,&apiDir
+if FileExist(apiDir "\_internal\datas\api_endpoint.json") {
+    startedOk := false
+    try {
+        api := LrmApi(LRMC_PROCESS_RECORD.path,pid)
+        startedOk := api.StartFirst()
+    } catch {
+        Log("LRMCAI 第一包選取或啟動未確認，不補送按鍵","WARN")
+    }
+    SetLrmcRunState(startedOk,"api-first",startedOk ? "首包已選取並確認執行" : "第一包狀態未確認")
+    WriteStep("LRMCAI 第一包",startedOk ? "已核對第一包並開始執行" : "未能確認啟動，請檢查第一包及 API",startedOk ? "INFO" : "ERROR")
+    ExitApp(startedOk ? 0 : 1)
 }
 
 Log("開始 OCR 識別...")

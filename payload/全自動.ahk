@@ -69,6 +69,7 @@ SetStoreCapsLockMode(false)
 #Include SelfHealingPolicy.ahk
 #Include GameMaintenanceHost.ahk
 #Include ManagedProcessGuard.ahk
+#Include LrmcApi.ahk
 #Include GameHotfixRuntime.ahk
 #Include GameAccountLoginRuntime.ahk
 #Include NativeBootstrapAssets.ahk
@@ -97,6 +98,7 @@ global REWARD_LOG_RECENT_WINDOW_SEC := 3600
 global REWARD_LRMCAI_RESTART_COOLDOWN_MS := 15000
 global REWARD_MONITOR_STATE_SECTION := "reward_monitor_runtime"
 global __REWARD_MONITOR_ACTIVE := false
+global LRM_PREVIEW := 0, LRM_LAST_INPUT := -10000, LRM_BLOCKED := "", LRM_CONTROL := ""
 global __REWARD_MONITOR_COMPLETION_PENDING := false
 global MAIL_NOTIFY_ENABLED := 1
 global MAIL_SECTION := "mail_notify"
@@ -157,8 +159,8 @@ global WUTHERING_STARTUP_WAIT_SEC := 45
 global WUTHERING_UPDATE_RECOVERY_WAIT_SEC := 300
 global WUTHERING_NO_WINDOW_TOLERANCE := 3
 global WUTHERING_NO_WINDOW_RESTART_SEC := 180
-global PAYLOAD_BUILD_VERSION := "5.55"
-global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.69"
+global PAYLOAD_BUILD_VERSION := "5.56"
+global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.70"
 global LAST_INPUT_ACTIVATION_FAILURE_CODE := ""
 global LAST_INPUT_ACTIVATION_FAILURE_DETAIL := ""
 global SERVER_SCHEDULE_ENABLED := false
@@ -1109,10 +1111,13 @@ OnRemoteControlStateChanged(state, command := "") {
     global __RESTART_RECOVERY_WAITING, __RESTART_RECOVERY_RETRY_ID
     global __REWARD_MONITOR_ACTIVE, __REWARD_MONITOR_COMPLETION_PENDING, RC_LRMC_RESUME_STATE
     ; 每次暫停／停止清掉上次恢復結果，不把舊任務的成功回報帶入新命令。
-    if state = "PAUSE" || state = "STOP"
-        RC_LRMC_RESUME_STATE := ""
+    if state = "PAUSE" || state = "STOP" {
+        LRM_PREVIEW := 0, LRM_CONTROL := "", RC_LRMC_RESUME_STATE := ""
+    }
     generationNonce := (IsObject(command) && command.HasOwnProp("remoteNonce"))
         ? command.remoteNonce : 0
+    if state = "GAME_TAP"
+        return LrmManualTap(command)
     if state = "RESTART_UPDATE"
         return PrepareRemoteUpdateRestart(command)
     if (state = "PAUSE")
@@ -1156,6 +1161,9 @@ OnRemoteControlStateChanged(state, command := "") {
         WriteLog("遠端控制：收到 STOP，開始完整關閉流程", "WARN")
         ShowTip("⏹ 遠端關閉中：腳本/遊戲/LRMCAI", 1800)
         ; 直接執行關閉流程，避免在收尾等待中先 ExitApp 導致計時器回呼來不及執行。
+        ; 即使服務已斷線或回覆失敗，仍走完整的遊戲、LRMCAI 與主腳本關閉流程。
+        if ProcessExist("LRMCAI.exe")
+            try LrmLocal().Control("stop")
         ShutdownGameLrmcOkww(false, "WEB_MANUAL")
         return
     }
@@ -1165,7 +1173,9 @@ OnRemoteControlStateChanged(state, command := "") {
         WriteLog("遠端控制：收到 PAUSE（軟停模式）", "WARN")
         ShowTip("⏸ 已切換為遠端暫停", 1500)
         if __WAITING_FOR_INTERACTIVE_DESKTOP {
-            WriteLog("遠端PAUSE：目前等待可互動桌面；已保存暫停狀態，不執行任何 UI 熱鍵", "INFO")
+            ; 桌面鎖定不操作視窗，仍可透過本機 API 暫停已啟動的任務。
+            if __REWARD_MONITOR_ACTIVE && ProcessExist("LRMCAI.exe")
+                LrmSync("PAUSE",generationNonce)
             return
         }
         SetTimer(RemotePauseHookTick.Bind(generationNonce), -50)
@@ -1175,7 +1185,8 @@ OnRemoteControlStateChanged(state, command := "") {
         if (state = "RUN" && __REMOTE_WAS_PAUSED) {
             __REMOTE_WAS_PAUSED := false
             if __WAITING_FOR_INTERACTIVE_DESKTOP {
-                WriteLog("遠端RUN：已解除等待期間的暫停；恢復探測仍不執行額外 UI 熱鍵", "INFO")
+                if __REWARD_MONITOR_ACTIVE && !__REWARD_MONITOR_COMPLETION_PENDING && ProcessExist("LRMCAI.exe")
+                    LrmSync("RUN",generationNonce)
                 return
             }
             if __REWARD_MONITOR_ACTIVE && !__REWARD_MONITOR_COMPLETION_PENDING
@@ -1247,47 +1258,8 @@ RemotePauseHookTick(generationNonce := 0) {
             ReleaseRemoteHookGenerationGuard(&auxGenerationMutex)
             Critical(previousAuxCritical)
         }
-        if !IsRemoteHookGenerationCurrent("PAUSE", generationNonce, "遠端PAUSE熱鍵前")
-            return
-
-        if !ProcessExist("LRMCAI.exe") {
-            WriteLog("遠端PAUSE：LRMCAI 未執行，略過 F9 與確認畫面等待；保留主流程暫停", "INFO")
-            return
-        } else {
-            if SendHotkeyToLrmc("{F9}", "遠端PAUSE", "PAUSE", generationNonce)
-                WriteLog("遠端PAUSE：已送出 F9 到 LRMCAI")
-            else
-                WriteLog("遠端PAUSE：送出 F9 到 LRMCAI 失敗", "WARN")
-        }
-
-        ; 收尾監測必須持續讀取 LRMCAI 新增日誌。這裡若進入最長 60 秒的模板等待，
-        ; AHK 的目前執行緒會壓住主監測迴圈，因此收尾階段只送出暫停熱鍵後立即返回。
-        if __REWARD_MONITOR_ACTIVE {
-            WriteLog("遠端PAUSE：目前位於收尾監測，略過確認.png等待，保持背景日誌監測不中斷", "INFO")
-        } else {
-            confirmTemplate := A_ScriptDir "\確認.png"
-            if FileExist(confirmTemplate) {
-                if WaitForTemplateVisible(confirmTemplate, 60, "PAUSE", generationNonce) {
-                    if !IsRemoteHookGenerationCurrent("PAUSE", generationNonce,
-                        "遠端PAUSE確認點擊前")
-                        return
-                    clickGenerationMutex := 0
-                    if !AcquireRemoteHookGenerationGuard("PAUSE", generationNonce,
-                        &clickGenerationMutex, "遠端PAUSE確認點擊")
-                        return
-                    try clickedConfirm := ClickTemplateIfFound(confirmTemplate)
-                    finally ReleaseRemoteHookGenerationGuard(&clickGenerationMutex)
-                    if clickedConfirm
-                        WriteLog("遠端PAUSE：60 秒內命中確認.png，已先執行點擊")
-                    else
-                        WriteLog("遠端PAUSE：已偵測到確認.png，但點擊失敗，繼續原暫停流程", "WARN")
-                } else if IsRemoteHookGenerationCurrent("PAUSE", generationNonce) {
-                    WriteLog("遠端PAUSE：60 秒內未檢測到確認.png，繼續原暫停流程", "INFO")
-                }
-            } else {
-                WriteLog("遠端PAUSE：找不到確認.png，略過模板檢測", "WARN")
-            }
-        }
+        if ProcessExist("LRMCAI.exe")
+            LrmSync("PAUSE",generationNonce)
     } finally {
         if (__REMOTE_PAUSE_HOOK_NONCE = generationNonce) {
             __REMOTE_PAUSE_HOTKEY_BUSY := false
@@ -1299,7 +1271,7 @@ RemotePauseHookTick(generationNonce := 0) {
 RemoteRunResumeHookTick(generationNonce := 0) {
     if GM_IsGateActive()
         return
-    global __REMOTE_RESUME_SYNC_BUSY, __REMOTE_RESUME_HOOK_NONCE
+    global __REMOTE_RESUME_SYNC_BUSY, __REMOTE_RESUME_HOOK_NONCE, RC_LRMC_RESUME_STATE
     global __REWARD_MONITOR_ACTIVE, __REWARD_MONITOR_COMPLETION_PENDING
     global __WAITING_FOR_INTERACTIVE_DESKTOP, RC_COMMAND_APPLY_IN_PROGRESS
 
@@ -1330,103 +1302,13 @@ RemoteRunResumeHookTick(generationNonce := 0) {
         if !IsRemoteHookGenerationCurrent("RUN", generationNonce, "遠端RUN恢復子腳本後")
             return
 
-        if !ProcessExist("LRMCAI.exe") {
-            WriteLog("遠端RUN：LRMCAI 尚未啟動，略過登入/OCR/Ctrl+F1同步，交由原啟動流程接續", "INFO")
-            ReportRemoteMonitorResume(generationNonce, "已解除暫停，等待 LRMCAI 啟動", "WARN")
-            return
+        ; 接續時不能切包、重開任務或強制退出地圖。先前的收尾條件優先。
+        if ProcessExist("LRMCAI.exe") && !__REWARD_MONITOR_COMPLETION_PENDING
+            LrmSync("RUN",generationNonce)
+        else {
+            RC_LRMC_RESUME_STATE := ""
+            SyncRemoteControlRuntimeState()
         }
-
-        ; 收尾條件已在 PAUSE 期間保存時，RUN 的唯一工作是解除暫停。
-        ; 不再進入登入模板/OCR等待或送 Ctrl+F1，以免把安全收尾平白延後一分鐘以上。
-        if (__REWARD_MONITOR_ACTIVE && __REWARD_MONITOR_COMPLETION_PENDING) {
-            WriteLog("遠端RUN：收尾完成條件已保存，略過登入/OCR/Ctrl+F1同步，直接交由收尾監測關閉", "INFO")
-            ReportRemoteMonitorResume(generationNonce, "條件已保存，繼續等待安全收尾")
-            return
-        }
-
-        hwnd := GetWutheringGameHwnd()
-        if !hwnd
-            hwnd := WaitForWutheringGameWindow(20)
-        if !IsRemoteHookGenerationCurrent("RUN", generationNonce, "遠端RUN取得遊戲視窗後")
-            return
-
-        loginTemplate := A_ScriptDir "\登入.png"
-        clickedLoginBackup := false
-        if FileExist(loginTemplate) {
-            ; 登入.png 只是「帳號在其他地方登入」後的重新登入備援。
-            ; RUN 只做一次背景 client 檢查；一般畫面沒有此模板時立即繼續
-            ; 主畫面驗證，不再白等 60 秒或提前送 Ctrl+F1。
-            loginDetected := IsTemplateVisible(loginTemplate)
-            if loginDetected {
-                if !IsRemoteHookGenerationCurrent("RUN", generationNonce, "遠端RUN備援登入點擊前")
-                    return
-                clickGenerationMutex := 0
-                if !AcquireRemoteHookGenerationGuard("RUN", generationNonce,
-                    &clickGenerationMutex, "遠端RUN備援登入點擊")
-                    return
-                clickedLoginBackup := false
-                try clickedLoginBackup := ClickTemplateIfFound(loginTemplate)
-                finally ReleaseRemoteHookGenerationGuard(&clickGenerationMutex)
-                if clickedLoginBackup {
-                    WriteLog("遠端RUN：命中異地登入備援畫面，已完成登入.png 點擊")
-                    if !IsRemoteHookGenerationCurrent("RUN", generationNonce,
-                        "遠端RUN備援登入處理後")
-                        return
-                } else {
-                    WriteLog("遠端RUN：異地登入備援模板已命中，但安全點擊未通過；繼續主畫面驗證", "WARN")
-                }
-            } else {
-                WriteLog("遠端RUN：未命中異地登入備援畫面，直接繼續主畫面驗證", "INFO")
-            }
-        } else {
-            WriteLog("遠端RUN：找不到異地登入備援模板，直接繼續主畫面驗證", "WARN")
-        }
-
-        if !hwnd {
-            WriteLog("遠端RUN：找不到鳴潮視窗，略過主畫面模板檢測與 Ctrl+F1", "WARN")
-            ReportRemoteMonitorResume(generationNonce, "未找到遊戲視窗，未送出 Ctrl+F1", "WARN")
-            return
-        }
-
-        if !clickedLoginBackup && __REWARD_MONITOR_ACTIVE {
-            CloseMapOnRemoteResume(hwnd, generationNonce)
-            if !RemoteMonitorResumeCurrent(generationNonce)
-                return
-        }
-        ready := clickedLoginBackup ? WaitGameReadyAfterConnect(hwnd,150,generationNonce).ok
-            : WaitEscMenuOCR(hwnd, 90, generationNonce)
-        if !ready {
-            WriteLog("遠端RUN：未檢測到 icon_main.png，略過送出 Ctrl+F1", "WARN")
-            ReportRemoteMonitorResume(generationNonce, "未確認遊戲主畫面，未送出 Ctrl+F1", "WARN")
-            return
-        }
-        if !IsRemoteHookGenerationCurrent("RUN", generationNonce, "遠端RUN Ctrl+F1前")
-            return
-
-        if !ProcessExist("LRMCAI.exe") {
-            WriteLog("遠端RUN：LRMCAI 未執行，略過送出 Ctrl+F1", "WARN")
-            ReportRemoteMonitorResume(generationNonce, "LRMCAI 未執行，未送出 Ctrl+F1", "WARN")
-            return
-        }
-
-        ; 以送鍵前的日誌位置當基準，避免把暫停前的路線當作已恢復。
-        logPath := __REWARD_MONITOR_ACTIVE ? ResolveRewardLogPath() : ""
-        offset := logPath != "" ? GetLogFileLength(logPath) : -1
-        since := A_Now
-        if !TrySendRunCtrlF1ToLrmc("遠端RUN恢復", generationNonce) {
-            ReportRemoteMonitorResume(generationNonce, "未送出 Ctrl+F1，請確認 LRMCAI 狀態", "WARN")
-            return
-        }
-        if !RemoteMonitorResumeCurrent(generationNonce)
-            return
-        ReportRemoteMonitorResume(generationNonce, "已送出 Ctrl+F1，等待 LRMCAI 回報任務", "INFO", "SENT")
-        if WaitRemoteResumeActivity(logPath, offset, since, generationNonce)
-            ReportRemoteMonitorResume(generationNonce, "已恢復監測，LRMCAI 日誌已確認任務執行", "INFO", "ACTIVE")
-        else
-            ReportRemoteMonitorResume(generationNonce, "已送出 Ctrl+F1，但未取得新的任務紀錄", "WARN", "UNCONFIRMED")
-    } catch as err {
-        WriteLog("遠端恢復檢查中斷：" err.Message, "WARN")
-        ReportRemoteMonitorResume(generationNonce, "恢復時遇到錯誤，請檢查 LRMCAI 狀態", "WARN", "UNCONFIRMED")
     } finally {
         if (__REMOTE_RESUME_HOOK_NONCE = generationNonce) {
             __REMOTE_RESUME_SYNC_BUSY := false
@@ -1435,193 +1317,218 @@ RemoteRunResumeHookTick(generationNonce := 0) {
     }
 }
 
-RemoteMonitorResumeCurrent(generationNonce) {
-    global __REWARD_MONITOR_ACTIVE, REMOTE_STOP_IN_PROGRESS, EXITING_FROM_TRAY, __RESTART_IN_PROGRESS
-    global REMOTE_SERVER_SWITCH_PENDING, REMOTE_UPDATE_RESTART_NONCE
-    return __REWARD_MONITOR_ACTIVE && !REMOTE_STOP_IN_PROGRESS && !EXITING_FROM_TRAY && !__RESTART_IN_PROGRESS
-        && !REMOTE_SERVER_SWITCH_PENDING && !REMOTE_UPDATE_RESTART_NONCE && !RC_IsPaused()
-        && IsRemoteHookGenerationCurrent("RUN", generationNonce)
-}
-
-; 主畫面驗證會暫時改寫 currentStep，結束時把步驟和 LRMCAI 實際進度一併送出。
-ReportRemoteMonitorResume(generationNonce, detail, level := "INFO", progress := "") {
-    global RC_LRMC_RESUME_STATE
-    previousCritical := Critical("On")
+; 僅在既有心跳讀取狀態。使用索引和數字，不公開包名、任務名稱、路徑或定位座標。
+LrmProgress() {
+    global __REWARD_MONITOR_ACTIVE, REMOTE_STOP_IN_PROGRESS
+    if !__REWARD_MONITOR_ACTIVE || REMOTE_STOP_IN_PROGRESS
+        return ""
     try {
-        if !RemoteMonitorResumeCurrent(generationNonce)
-            return
-        RC_LRMC_RESUME_STATE := level = "WARN" && progress = "" ? "FAILED" : progress
-        ; 只把狀態更新放在不可中斷區段，網路請求在釋放後使用最新狀態。
-        WriteStep("收尾監測", detail, level, false)
-    } finally Critical(previousCritical)
-    SyncRemoteControlRuntimeState()
-}
-
-TrySendRunCtrlF1ToLrmc(reason := "", generationNonce := 0) {
-    if !IsRemoteHookGenerationCurrent("RUN", generationNonce, "遠端RUN送鍵")
-        return false
-    if !ProcessExist("LRMCAI.exe") {
-        WriteLog("遠端RUN：LRMCAI 未執行，略過送出 Ctrl+F1", "WARN")
-        return false
+        status := LrmLocal().Call("run/status")
+        taskState := status["run"], nav := status["nav"], fight := status["combat"]
+        phase := taskState["paused"] ? "已暫停" : !taskState["running"] ? "未執行"
+            : fight["combo_playing"] ? "戰鬥中" : status["flags"]["teleporting"] ? "傳送中"
+            : nav["active"] ? "尋路中" : "執行中"
+        info := phase " · 任務索引 " Integer(taskState["task"]["index"])
+            . " · 輪次 " Integer(taskState["round"]["current"]) "/" Integer(taskState["round"]["total"])
+        if nav["total"] > 0
+            info .= " · 剩餘路點 " Integer(nav["waypoints_left"]) "/" Integer(nav["total"])
+        return info " · 卡住 " Integer(nav["stuck_count"]) " 次"
     }
-
-    if SendHotkeyToLrmc("^{F1}", reason != "" ? reason : "遠端RUN恢復",
-        "RUN", generationNonce) {
-        WriteLog("遠端RUN：已送出 Ctrl+F1 到 LRMCAI")
-        return true
-    }
-
-    WriteLog("遠端RUN：送出 Ctrl+F1 到 LRMCAI 失敗", "WARN")
-    return false
+    return "未取得 LRMCAI 狀態"
 }
 
-
-; 正規化為 1280×720 後，只看左上角穩定的「探索度」。切換地區、探索進度改變、
-; 數字與百分號被切成不同文字框時都不影響判定。遇到彈窗或登入畫面則不送鍵。
-RemoteMapVisible(blocks) {
-    if !(blocks is Array)
+; 在原有監測迴圈內讀取近期尾端。LRMCAI 在繁中 Windows 仍可寫出 CP936，
+; 因此獨立解碼同一小段原始資料，不改動領獎游標或原日誌編碼。
+LrmStalled(path) {
+    logStream := FileOpen(path,"r")
+    if !IsObject(logStream)
         return false
-    found := false
-    for block in blocks {
-        text := RegExReplace(block.text,"\s+","")
-        if RegExMatch(text,"^(?:[確确][认認定]|取消|登[入录錄]|[点點][擊击][连連]接|退出[游遊][戲戏])$")
-            return false
-        if !InStr(text,"探索度") || !block.HasOwnProp("boxPoint") || !block.boxPoint.Length
-            continue
-        pt := block.boxPoint[1]
-        if pt.x >= 30 && pt.x <= 175 && pt.y >= 42 && pt.y <= 108
-            found := true
-    }
-    return found
-}
-
-ReadRemoteResumeMap(hwnd) {
-    global GM_CONTROLLER
-    frame := CaptureVerifiedGameClient(hwnd)
-    if !IsObject(frame)
-        return false
-    normalized := frame.width = 1280 && frame.height = 720 ? frame
-        : ImagePutBuffer({Buffer:frame,scale:[1280,720]})
-    ; 與快照一樣只在記憶體處理已驗證的遊戲客戶區，排除底部識別碼。不寫圖、不上傳文字。
-    safe := GamePreviewCrop(normalized)
-    png := ImagePutEncodedBuffer({Buffer:safe},"png")
-    if !IsObject(GM_CONTROLLER.ocrEngine)
-        GM_CONTROLLER.ocrEngine := RapidOcr()
-    return RemoteMapVisible(GM_CONTROLLER.ocrEngine.ocr_from_binary(png,png.Size,0,true))
-}
-
-; F9 會停下 LRMCAI，但可能把遊戲留在傳送地圖。只處理已進入收尾監測的 RUN，
-; 每次按鍵前重新確認命令、視窗與地圖；若傳送詳情頁先收起，最多再檢查一次。
-CloseMapOnRemoteResume(hwnd, generationNonce) {
-    global GM_CONTROLLER
     try {
-        if !RemoteMonitorResumeCurrent(generationNonce) || !IsObject(GM_CONTROLLER)
-            || GM_CONTROLLER.state.phase != "READY" || GMHost_GetManagedGameHwnd() != hwnd
-            || !IsUsableWutheringInputWindow(hwnd) || !GetInteractiveDesktopState().ok
-            return
-        identity := GMHost_GameIdentityKey(hwnd)
-        if !identity
-            return
-        pid := WinGetPID("ahk_id " hwnd)
-        Loop 2 {
-            if !RemoteMonitorResumeCurrent(generationNonce) || GMHost_GameIdentityKey(hwnd) != identity
-                return
-            if !ReadRemoteResumeMap(hwnd) || !RemoteMonitorResumeCurrent(generationNonce)
-                return
-            if GetForegroundRelationToTarget(hwnd) != "exact" {
-                if !PrepareVerifiedWindowForInput(hwnd,pid,"遠端恢復退出地圖")
-                    return
-            }
-            GameReadyInterval(150,generationNonce)
-            if !RemoteMonitorResumeCurrent(generationNonce) || GMHost_GameIdentityKey(hwnd) != identity
-                || GetForegroundRelationToTarget(hwnd) != "exact" || !ReadRemoteResumeMap(hwnd)
-                return
-            mutex := 0
-            if !AcquireRemoteHookGenerationGuard("RUN",generationNonce,&mutex,"遠端恢復退出地圖")
-                return
-            previousCritical := Critical("On")
-            try {
-                if !RemoteMonitorResumeCurrent(generationNonce) || GMHost_GameIdentityKey(hwnd) != identity
-                    || !GetInteractiveDesktopState().ok || !IsUsableWutheringInputWindow(hwnd)
-                    || GetKeyState("Esc","P") || GetForegroundRelationToTarget(hwnd) != "exact"
-                    return
-                SendEvent("{Esc}")
-            } finally {
-                Critical(previousCritical)
-                ReleaseRemoteHookGenerationGuard(&mutex)
-            }
-            WriteLog("遠端恢復：連續兩次辨識到遊戲地圖，已送出 Esc，等待重新驗證主畫面")
-            GameReadyInterval(950,generationNonce)
+        logStream.Pos := Max(0,logStream.Length-16384)
+        bytes := Buffer(16384)
+        size := logStream.RawRead(bytes)
+    } finally logStream.Close()
+    if !size
+        return false
+    for enc in ["UTF-8","CP936"] {
+        count := 0, first := "", last := ""
+        for line in StrSplit(StrGet(bytes,size,enc),"`n") {
+            if !IsRecentRewardMonitorLogLine(line,55)
+                continue
+            if RegExMatch(line,"未知界面|未知介面") {
+                last := ExtractLogTimestampToA_NowFormat(line)
+                if !count
+                    first := last
+                count++
+            } else if RegExMatch(line,"[寻尋]路|[连連]招|[到抵][达達]|[传傳]送完成")
+                count := 0
         }
-    } catch as err {
-        ; 未辨識到地圖或擷取失敗時，仍交給原有主畫面連續兩次驗證，不能直接送出 Ctrl+F1。
-        WriteLog("遠端恢復：略過地圖處理，保留主畫面驗證：" err.Message,"WARN")
-    }
-}
-
-; Ctrl+F1 送達不一定開始跑圖。只讀送鍵前取得的檔尾之後、時間相符的活動，
-; 不沿用舊行、不更改領獎監測游標，也不把「任務包清單」或結束訊息視為成功。
-RemoteResumeHasActivity(text, since) {
-    for line in StrSplit(text,"`n","`r") {
-        if RegExMatch(line," - LRMCAI - INFO - (?:[执執]行[:：].+任[务務]|按下M\s+打[開开]地[图圖]|正在[规規][划劃]路[径徑]|加[载載]路[线線]地[图圖]中|在[连連]招中)")
-            && ExtractLogTimestampToA_NowFormat(line) >= since
+        if count >= 6 && DateDiff(last,first,"Seconds") >= 15 && DateDiff(A_Now,last,"Seconds") <= 12
             return true
     }
     return false
 }
 
-WaitRemoteResumeActivity(logPath, offset, since, generationNonce) {
-    if logPath = "" || offset < 0
+; 只承認已知教學頁。文字以完整 Medium 辨識，頁碼再以底部三點交叉核對。
+; 未知頁、第三頁、找不到標題或頁碼均不猜測 Esc 或確認按鈕。
+LrmTutorialPage(label,lights) {
+    label := RegExReplace(label,"[\s·•・.。:：]","")
+    if RegExMatch(label,"^雨幕[競竞]速[賽赛]道[開开][啟启]$") && lights = "100"
+        return 1
+    if RegExMatch(label,"^(雨幕[競竞]速)?[簡简][單单][賽赛]道$") && lights = "010"
+        return 2
+    return 0
+}
+
+LrmDots(frame) {
+    result := ""
+    for ratio in [0.458,0.50,0.542] {
+        rgb := frame[Round(frame.width*ratio),Round(frame.height*0.806)]
+        result .= ((rgb>>8)&255) >= 175 ? "1" : "0"
+    }
+    return result
+}
+
+; 只對與原安裝、程序及客戶區完全相符的 LRMCAI 綁定視窗送出一次動作。
+LrmInputAllowed(hwnd,identity) {
+    global GM_CONTROLLER, __REWARD_MONITOR_ACTIVE, __REWARD_MONITOR_COMPLETION_PENDING
+    global REMOTE_STOP_IN_PROGRESS, __RESTART_IN_PROGRESS, REMOTE_SERVER_SWITCH_PENDING
+    return !!hwnd && !!identity && __REWARD_MONITOR_ACTIVE && !__REWARD_MONITOR_COMPLETION_PENDING
+        && !REMOTE_STOP_IN_PROGRESS && !__RESTART_IN_PROGRESS && !REMOTE_SERVER_SWITCH_PENDING
+        && GM_CONTROLLER.state.phase = "READY" && !RC_IsPaused() && GetInteractiveDesktopState().ok
+        && GMHost_GetManagedGameHwnd() = hwnd && GMHost_GameIdentityKey(hwnd) = identity
+}
+
+LrmInputClient(hwnd,frame) {
+    api := LrmLocal(), win := api.Call("window"), status := api.Call("run/status")
+    if win["hwnd"] != hwnd || !win["resolution_ok"] || win["client_size"][1] != frame.width
+        || win["client_size"][2] != frame.height || !status["run"]["running"] || status["run"]["paused"]
+        throw Error("LRMCAI 遊戲視窗或執行狀態不符")
+    return api
+}
+
+; 小範圍及全圖分別抽樣。允許細微壓縮差異，但畫面切換、彈窗或目標位置改變即取消。
+LrmSameView(oldFrame,newFrame,x,y) {
+    if oldFrame.width != newFrame.width || oldFrame.height != newFrame.height
         return false
-    deadline := MonotonicTickMs()+10000
-    while MonotonicTickMs() < deadline && RemoteMonitorResumeCurrent(generationNonce) {
+    for localArea in [false,true] {
+        changed := 0
+        loop 24 {
+            row := localArea ? Min(oldFrame.height-1,Max(0,y+(A_Index-12)*2)) : Floor((A_Index-0.5)*oldFrame.height/24)
+            loop 32 {
+                col := localArea ? Min(oldFrame.width-1,Max(0,x+(A_Index-16)*2)) : Floor((A_Index-0.5)*oldFrame.width/32)
+                a := oldFrame[col,row], b := newFrame[col,row]
+                if Max(Abs((a&255)-(b&255)),Abs(((a>>8)&255)-((b>>8)&255)),Abs(((a>>16)&255)-((b>>16)&255))) > 32
+                    if ++changed > (localArea ? 12 : 32)
+                        return false
+            }
+        }
+    }
+    return true
+}
+
+LrmCheckStall(path) {
+    global LRM_BLOCKED, LRM_PREVIEW, LRM_LAST_INPUT
+    static lastCheck := -10000, attempted := 0
+    if MonotonicTickMs()-lastCheck < 10000
+        return
+    lastCheck := MonotonicTickMs()
+    try {
+        if !LrmStalled(path) {
+            LRM_BLOCKED := "", attempted := 0
+            return
+        }
+        LRM_BLOCKED := "持續遇到未知介面，請檢查最新遊戲畫面"
+        hwnd := GMHost_GetManagedGameHwnd(), identity := GMHost_GameIdentityKey(hwnd)
+        if !LrmInputAllowed(hwnd,identity) || attempted >= 2 || lastCheck-LRM_LAST_INPUT < 10000
+            return
+        frame := CaptureVerifiedGameClient(hwnd)
+        if !IsObject(frame)
+            return
+        lights := LrmDots(frame)
+        if lights != "100" && lights != "010"
+            return
+        roi := frame.Crop(0,Floor(frame.height*0.27),Floor(frame.width*0.55),Floor(frame.height*0.09))
+        png := ImagePutEncodedBuffer({Buffer:roi},"png")
+        page := 0
+        for block in RapidOcr().ocr_from_binary(png,png.Size,0,true)
+            page := Max(page,LrmTutorialPage(block.text,lights))
+        if !page || page <= attempted || !LrmStalled(path) || !LrmInputAllowed(hwnd,identity)
+            return
+        api := LrmInputClient(hwnd,frame)
+        fresh := CaptureVerifiedGameClient(hwnd)
+        if !IsObject(fresh) || LrmDots(fresh) != lights || !LrmSameView(frame,fresh,Round(frame.width*0.18),Round(frame.height*0.32))
+            return
+        previous := Critical("On")
         try {
-            stream := FileOpen(logPath,"r")
-            try {
-                bytes := stream.Length-offset
-                if bytes < 0
-                    return false
-                if bytes > 0 {
-                    ; 直讀有限的新增位元組，同時支援 UTF-8 與 LRMCAI 在本機使用的 CP936。
-                    buf := Buffer(Min(bytes,131072))
-                    stream.Pos := offset
-                    size := stream.RawRead(buf,buf.Size)
-                    if size && (RemoteResumeHasActivity(StrGet(buf,size,"UTF-8"),since)
-                        || RemoteResumeHasActivity(StrGet(buf,size,"CP936"),since))
-                        return true
-                }
-            } finally stream.Close()
-        } catch {
-            ; 日誌正在輪替或暫被占用時只重讀，絕不因未確認而重送切換型熱鍵。
-        }
-        GameReadyInterval(350,generationNonce)
-    }
-    return false
-}
-
-WaitForTemplateVisible(templatePath, timeoutSec := 60, expectedState := "", generationNonce := 0) {
-    deadline := MonotonicTickMs() + timeoutSec * 1000
-    while (MonotonicTickMs() < deadline) {
-        if (expectedState != ""
-            && !IsRemoteHookGenerationCurrent(expectedState, generationNonce))
-            return false
-        if IsTemplateVisible(templatePath)
-            return true
-        RawSleep(400)
-    }
-    return false
-}
-
-IsTemplateVisible(templatePath) {
-    x := 0
-    y := 0
-    try {
-        ; 登入／確認模板只能由鳴潮 client 的背景截圖命中；不可退回全螢幕，
-        ; 否則桌面、瀏覽器或遠端控制頁的相似圖片會誤觸重新登入備援。
-        return FindTemplateInWutheringWindow(templatePath, &x, &y)
+            if !LrmInputAllowed(hwnd,identity) || LRM_LAST_INPUT > lastCheck
+                return
+            attempted := page, LRM_PREVIEW := 0, LRM_LAST_INPUT := MonotonicTickMs()
+            api.Call("input/key",'{"key":"d","action":"tap","hold":0.1}')
+            LRM_BLOCKED := "已嘗試翻過雨幕競速教學，等待遊戲進度"
+            WriteLog("LRMCAI 已接收雨幕競速教學第 " page " 頁翻頁，等待後續進度")
+        } finally Critical(previous)
     } catch {
-        return false
+        if LRM_BLOCKED != ""
+            LRM_BLOCKED := "介面仍待確認，請檢查遊戲畫面"
     }
+}
+
+LrmPoint(value,at,width,height) {
+    if !RegExMatch(value,"^(\d{13})-([0-9]{1,4})-([0-9]{1,4})\z",&m) || Integer(m[1]) != at
+        return 0
+    ; 座標以萬分比映回已裁切的可見區，永遠無法指定底部 UID 或其他桌面位置。
+    return {x:Floor(width*Integer(m[2])/10000),y:Floor(height*Integer(m[3])/10000)}
+}
+
+LrmManualTap(command) {
+    global LRM_PREVIEW, LRM_LAST_INPUT, __RUNTIME_DIAGNOSTICS_ACTIVE, REMOTE_CONTROL_ACTIVE
+    reject := {code:"REJECTED",detail:"畫面過期、已變動或狀態不允許，請重新確認"}
+    snap := LRM_PREVIEW
+    if !IsObject(snap) || !IsObject(command) || !command.HasOwnProp("tap") || !REMOTE_CONTROL_ACTIVE || !__RUNTIME_DIAGNOSTICS_ACTIVE
+        || !LrmInputAllowed(snap.hwnd,snap.identity) || MonotonicTickMs()-snap.tick > 180000
+        return reject
+    pt := LrmPoint(command.tap,snap.at,snap.frame.width,snap.frame.height)
+    if !IsObject(pt)
+        return reject
+    LRM_PREVIEW := 0
+    try {
+        current := CaptureVerifiedGameClient(snap.hwnd)
+        api := LrmInputClient(snap.hwnd,current)
+        if !LrmSameView(snap.frame,GamePreviewCrop(current),pt.x,pt.y)
+            || !LrmInputAllowed(snap.hwnd,snap.identity) || MonotonicTickMs()-snap.tick > 180000
+            return reject
+        LRM_LAST_INPUT := MonotonicTickMs()
+        api.Call("input/click",'{"x":' pt.x ',"y":' pt.y ',"button":"left","double":false}')
+        return {code:"APPLIED",detail:"LRMCAI 已接收單次點擊，請核對下一張畫面"}
+    } catch
+        return {code:"UNCONFIRMED",detail:"未確認點擊結果，不自動重送"}
+}
+
+LrmLocal() {
+    global CFG_FILE
+    return LrmApi(NormalizePath(IniReadSafe(CFG_FILE,"paths","LRMC","")))
+}
+
+; ACK 只代表主腳本接受意圖。命令世代沒變且實際狀態符合，才回報 API 已同步。
+LrmSync(state,nonce) {
+    global RC_LRMC_RESUME_STATE, LRM_CONTROL
+    ok := false, mutex := 0
+    previous := Critical("On")
+    try {
+        if !AcquireRemoteHookGenerationGuard(state,nonce,&mutex)
+            return
+        try ok := LrmLocal().Control(state = "PAUSE" ? "pause" : "resume")
+        if !IsRemoteHookGenerationCurrent(state,nonce)
+            return
+        LRM_CONTROL := ok ? (state = "PAUSE" ? "已確認暫停" : "已確認繼續") : "主腳本已收件，LRMCAI 狀態未確認"
+        RC_LRMC_RESUME_STATE := state = "RUN" ? (ok ? "ACTIVE" : "FAILED") : ""
+        WriteLog("LRMCAI API " state " " LRM_CONTROL,ok ? "INFO" : "WARN")
+    } finally {
+        ReleaseRemoteHookGenerationGuard(&mutex)
+        Critical(previous)
+    }
+    SyncRemoteControlRuntimeState()
 }
 
 IsLoginScreenByOcr(hwnd) {
@@ -1758,122 +1665,12 @@ ResumeProcessByPid(pid) {
     return (ntStatus = 0)
 }
 
-SendHotkeyToLrmc(hotkey, reason := "", expectedState := "", generationNonce := 0) {
-    target := ResolveLrmcTargetWindow()
-    if !target.hwnd {
-        WriteLog("送出快捷鍵到 LRMCAI 失敗：找不到可用視窗，hotkey=" hotkey, "WARN")
-        return false
-    }
-
-    targetSpec := "ahk_id " target.hwnd
-    wasTopmost := false
-    try {
-        try wasTopmost := (WinGetExStyle(targetSpec) & 0x8) != 0 ; WS_EX_TOPMOST
-        if !wasTopmost
-            try WinSetAlwaysOnTop(1, targetSpec)
-
-        prepareReason := ""
-        if !PrepareVerifiedWindowForInput(target.hwnd, target.pid,
-            "LRMCAI 快捷鍵｜" reason, &prepareReason) {
-            WriteLog("LRMCAI 快捷鍵未送出：無法確認目標安全前景 | hotkey=" hotkey
-                " hwnd=" target.hwnd " pid=" target.pid " reason=" prepareReason, "WARN")
-            return false
-        }
-
-        desiredGenerationMutex := 0
-        if (expectedState != ""
-            && !AcquireRemoteHookGenerationGuard(expectedState, generationNonce,
-                &desiredGenerationMutex, "LRMCAI 快捷鍵"))
-            return false
-        previousCritical := Critical("On")
-        try {
-            ; generation check 與 SendEvent 放在同一個不可中斷區段，避免較新
-            ; RUN／PAUSE 已 durable 後，舊 hook 又在最後一刻送出反向熱鍵。
-            if (expectedState != ""
-                && !RC_IsDesiredStateGenerationCurrent(expectedState, generationNonce)) {
-                WriteLog("LRMCAI 快捷鍵已取消：desired generation 已更新 | hotkey=" hotkey
-                    " state=" expectedState " nonce=" generationNonce, "INFO")
-                return false
-            }
-            if (WinGetPID(targetSpec) != target.pid)
-                return false
-            relation := GetForegroundRelationToTarget(target.hwnd, &foregroundHwnd)
-            if !IsSafeInputWindowRelation(relation, "root") {
-                WriteLog("LRMCAI 快捷鍵已取消：送鍵前失去前景 | target=" target.hwnd
-                    " foreground=" foregroundHwnd " relation=" relation, "WARN")
-                return false
-            }
-            SendEvent(hotkey)
-        } finally {
-            Critical(previousCritical)
-            ReleaseRemoteHookGenerationGuard(&desiredGenerationMutex)
-        }
-        if (reason != "")
-            WriteLog("已在驗證過的 LRMCAI 前景嘗試送出快捷鍵: " hotkey "（" reason "） | hwnd=" target.hwnd " pid=" target.pid " title=" target.title)
-        else
-            WriteLog("已在驗證過的 LRMCAI 前景嘗試送出快捷鍵: " hotkey " | hwnd=" target.hwnd " pid=" target.pid " title=" target.title)
-        return true
-    } catch as e {
-        WriteLog("送出快捷鍵到 LRMCAI 失敗: " hotkey " | hwnd=" target.hwnd " pid=" target.pid " title=" target.title " | " e.Message, "WARN")
-        return false
-    } finally {
-        if (!wasTopmost && WinExist(targetSpec))
-            try WinSetAlwaysOnTop(0, targetSpec)
-    }
-}
-
 RawSleep(delayMs) {
     ms := 0
     try ms := Integer(delayMs)
     if (ms < 0)
         ms := 0
     DllCall("Sleep", "UInt", ms)
-}
-
-ResolveLrmcTargetWindow() {
-    best := { hwnd: 0, pid: 0, title: "", class: "", score: -1 }
-
-    if !ProcessExist("LRMCAI.exe")
-        return best
-
-    try {
-        for hwnd in WinGetList("ahk_exe LRMCAI.exe") {
-            title := ""
-            class := ""
-            visible := false
-
-            try title := WinGetTitle("ahk_id " hwnd)
-            try class := WinGetClass("ahk_id " hwnd)
-            try visible := DllCall("IsWindowVisible", "ptr", hwnd, "int")
-
-            score := 0
-            if (visible)
-                score += 40
-            if (title != "")
-                score += 10
-            if InStr(title, "LRMCAI")
-                score += 50
-            if (title ~= "i)LRMCAI.*\d")
-                score += 100
-            if (class != "ConsoleWindowClass")
-                score += 20
-
-            if (score > best.score) {
-                best := { hwnd: hwnd, pid: WinGetPID("ahk_id " hwnd), title: title, class: class, score: score }
-            }
-        }
-    }
-
-    if (!best.hwnd) {
-        try {
-            hwnd := WinExist("ahk_exe LRMCAI.exe")
-            if hwnd {
-                best := { hwnd: hwnd, pid: WinGetPID("ahk_id " hwnd), title: WinGetTitle("ahk_id " hwnd), class: "", score: 0 }
-            }
-        }
-    }
-
-    return best
 }
 
 SetSoftPauseClockState(isPaused, nowTick := 0) {
@@ -6744,6 +6541,8 @@ MonitorRewardAndShutdown() {
 
         loop {
             paused := REMOTE_CONTROL_ACTIVE && RC_IsPaused()
+            if !paused && !__REWARD_MONITOR_COMPLETION_PENDING
+                LrmCheckStall(logPath)
             warmupFinished := (MonotonicTickMs() >= warmupDeadline)
 
             if paused {
@@ -9887,11 +9686,12 @@ PublishVerifiedGamePreview() {
     if !IsObject(frame) || GMHost_GameIdentityKey(hwnd) != identity
         return false
 
-    ; 只接受有遊戲 HUD 的畫面，排除黑畫面、登入、讀取以及大部分選單。
+    ; 持續卡住才允許已驗證遊戲的非 HUD 畫面，仍強制裁切及全幅敏感文字檢查。
+    capturedTick := MonotonicTickMs(), capturedAt := RC_UnixMs()
     normalized := frame.width = 1280 && frame.height = 720 ? frame
         : ImagePutBuffer({Buffer:frame,scale:[1280,720]})
     hud := normalized.Crop(780,580,500,140)
-    if !IsValidImagePutSearchHit(hud.ImageSearch(A_ScriptDir "\icon_main.png",100),hud)
+    if LRM_BLOCKED = "" && !IsValidImagePutSearchHit(hud.ImageSearch(A_ScriptDir "\icon_main.png",100),hud)
         return false
     safe := GamePreviewCrop(frame)
     png := ImagePutEncodedBuffer({Buffer:safe},"png")
@@ -9909,7 +9709,11 @@ PublishVerifiedGamePreview() {
             || GM_CONTROLLER.state.phase != "READY" || __RESTART_IN_PROGRESS || REMOTE_STOP_IN_PROGRESS
             return false
         __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK := MonotonicTickMs()
-        return RC_PublishRuntimeSnapshot("data:image/jpeg;base64," jpeg,RC_UnixMs(),"",width,height,"INFO",RUN_ID)
+        if !RC_PublishRuntimeSnapshot("data:image/jpeg;base64," jpeg,capturedAt,"",width,height,"INFO",RUN_ID)
+            return false
+        if LRM_LAST_INPUT < capturedTick && GMHost_GameIdentityKey(hwnd) = identity
+            LRM_PREVIEW := {frame:safe,at:capturedAt,tick:capturedTick,hwnd:hwnd,identity:identity}
+        return true
     }
     return false
 }

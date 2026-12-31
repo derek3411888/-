@@ -483,7 +483,8 @@ RC_PollCommandTickCore() {
     requestedServerName := RC_JsonGetString(resp, "requestedServerName")
     RC_ApplyRemoteState(desired, nonce, {
         serverIndex: requestedServerIndex,
-        serverName: requestedServerName
+        serverName: requestedServerName,
+        tap: desired = "GAME_TAP" ? RC_JsonGetString(resp,"directTap") : ""
     })
 }
 
@@ -1135,8 +1136,8 @@ RC_ApplyRemoteState(desired, nonce, command := "", recoverClaim := false) {
     global RC_ACTIVE_STOP_ACK, RC_ACTIVE_STOP_SIDE_EFFECTS_COMPLETE
     global __RESTART_IN_PROGRESS, __NEXTSERVER_RESTART
     d := StrUpper(Trim(desired, " `t`r`n"))
-    if (d != "RUN" && d != "PAUSE" && d != "STOP" && d != "SWITCH_SERVER" && d != "COMPLETE_SERVER" && d != "RESTART_UPDATE")
-        d := "RUN"
+    if (d != "RUN" && d != "PAUSE" && d != "STOP" && d != "SWITCH_SERVER" && d != "COMPLETE_SERVER" && d != "RESTART_UPDATE" && d != "GAME_TAP")
+        return false
 
     ; 在任何 callback／ACK／狀態副作用之前，以短 Critical 原子重驗並 claim nonce。
     ; 即使 timer 與啟動 fresh poll 在 HTTP 讓出期間交錯，也只有第一個執行緒能套用。
@@ -1188,14 +1189,18 @@ RC_ApplyRemoteState(desired, nonce, command := "", recoverClaim := false) {
         if recoveredClaim
             RC_Log("Replaying interrupted claimed command: state=" d " nonce=" nonce, "WARN")
 
-    if (d = "SWITCH_SERVER" || d = "COMPLETE_SERVER" || d = "RESTART_UPDATE") {
+    if (d = "SWITCH_SERVER" || d = "COMPLETE_SERVER" || d = "RESTART_UPDATE" || d = "GAME_TAP") {
         ; 切服與標記今日完成都是一次性動作，不把 client 執行狀態改成動作名稱。
         ; callback 負責驗證與持久化；切服 ACK 必須在真正關閉前送出。
         resultCode := "HANDLER_ERROR"
         resultDetail := "裝置未完成伺服器命令處理"
         previousActionCritical := Critical("On")
         try {
-            if (RC_ON_STATE_CHANGED = "") {
+            ; 圖片點擊只能在原程序消耗一次。中斷後回復 claim 時只能回報，不得重按。
+            if recoveredClaim && d = "GAME_TAP" {
+                resultCode := "REJECTED"
+                resultDetail := "舊畫面命令不可重播"
+            } else if (RC_ON_STATE_CHANGED = "") {
                 resultCode := "NO_HANDLER"
                 resultDetail := "裝置未註冊伺服器命令處理器"
             } else {
@@ -1267,7 +1272,7 @@ RC_ApplyRemoteState(desired, nonce, command := "", recoverClaim := false) {
     }
 
     resultCode := "ACCEPTED"
-    resultDetail := "RUN/PAUSE 軟狀態已持久保存；LRMCAI 背景同步已排程（不代表快捷鍵已完成）"
+    resultDetail := "RUN/PAUSE 軟狀態已持久保存；LRMCAI 背景同步已排程（等待 API 實際狀態）"
     applied := false
     desiredAlreadyActive := (recoverClaim
         && RC_IsDesiredStateGenerationCurrent(d, nonce)
@@ -1293,7 +1298,7 @@ RC_ApplyRemoteState(desired, nonce, command := "", recoverClaim := false) {
     if desiredAlreadyActive {
         ; 同一存活程序可能只因 pending ACK 寫入失敗而在下一個 poll 進入 recovery。
         ; desired 與 pause gate 都已是同一 generation 時，只補 durable ACK，不重排
-        ; F9／Ctrl+F1；新程序的 PAUSE gate 尚未啟用，因此不會誤走此捷徑。
+        ; LRMCAI API；新程序的 PAUSE gate 尚未啟用，因此不會誤走此捷徑。
         resultDetail := "RUN/PAUSE 軟狀態已持久保存；補送 ACK（背景同步不重複排程）"
     } else if (RC_ON_STATE_CHANGED = "") {
         resultCode := "ACCEPTED_NO_HOOK"
@@ -1321,7 +1326,7 @@ RC_ApplyRemoteState(desired, nonce, command := "", recoverClaim := false) {
     }
 
     ; PAUSE/RUN 的 UI hook 是非同步；ACK 只確認 desired state durable，
-    ; 不誤稱 F9／Ctrl+F1 已完成，也不把 callback 後的硬崩當作可安全重播點。
+    ; 不誤稱 LRMCAI API 已完成，也不把 callback 後的硬崩當作可安全重播點。
     RC_PatchClientState(d, false)
     if RC_PatchCommandAck(nonce, d, resultCode, resultDetail)
         RC_ClearCommandClaimThrough(nonce, "state-command-ack-staged")
@@ -1693,6 +1698,12 @@ RC_PatchDirectHeartbeat(state, nowMs) {
     flags := "remoteRestartSupported|serverScheduleEnabled|serverAllCompletedToday|serverSwitchNotifyPending"
         . "|recordingEnabled|recordingActive|recordingStatusAvailable|lastSettingsAckApplied"
         . "|effectiveServerScheduleEnabled|effectiveRuntimeDiagnosticsEnabled|effectiveMaintenanceEnabled"
+    ; 進度只附在既有直連心跳，不新增文件、讀取或更新頻率。
+    global LRM_CONTROL, LRM_BLOCKED, __REWARD_MONITOR_ACTIVE
+    details["lrmControl"] := LRM_CONTROL
+    details["lrmBlocked"] := LRM_BLOCKED
+    details["lrmProgress"] := state = "OFFLINE" ? "" : LrmProgress()
+    details["lrmTap"] := state = "RUN" && __REWARD_MONITOR_ACTIVE ? 1 : 0
     for suffix,value in RC_ReadDirectOptions() {
         details["effective" suffix] := value
         if RC_DirectOptions()[suffix][3] = "bool"
@@ -2654,7 +2665,7 @@ RC_FirestoreGetClientDoc() {
     if (RCSH_TRANSPORT = "firestore") {
         global RUN_ID
         url := RC_ClientDocUrl()
-        for key in ["directCommandNonce","directCommandSession","nonce","desiredState","requestedServerIndex",
+        for key in ["directCommandNonce","directCommandSession","directTap","nonce","desiredState","requestedServerIndex",
             "requestedServerName","lastAckNonce","lastAckState","lastAckResult","lastAckDetail","lastAckAt",
             "lastAckServerIndex","lastAckServerName","directSettingsRevision","desiredSettingsSchemaVersion",
             "desiredSettingsRevision","desiredServerScheduleEnabled","desiredServerScheduleList",
@@ -2673,7 +2684,7 @@ RC_FirestoreGetClientDoc() {
         state := RC_JsonGetString(r.body,"desiredState")
         if nonce > 0 && nonce <= 2147483647 && nonce = RC_JsonGetInteger(r.body,"directCommandNonce",0)
             && RC_JsonGetString(r.body,"directCommandSession") == RUN_ID
-            && RegExMatch(state,"^(RUN|PAUSE|STOP|RESTART_UPDATE|SWITCH_SERVER|COMPLETE_SERVER)$")
+            && RegExMatch(state,"^(RUN|PAUSE|STOP|GAME_TAP|RESTART_UPDATE|SWITCH_SERVER|COMPLETE_SERVER)$")
             return r.body
         ; 沒有有效命令仍須處理設定，不把殘留的 STOP 或切服動作帶入下一輪。
         if !RC_ShouldDeferCommandsForRestart()
