@@ -289,7 +289,7 @@ RC_BuildStringArrayJson(values) {
     return json "]"
 }
 
-RC_PublishRuntimeSnapshot(dataUri, capturedAt, reason := "", width := 0, height := 0, level := "INFO", gameSession := "") {
+RC_PublishRuntimeSnapshot(dataUri, capturedAt, reason := "", width := 0, height := 0, level := "INFO", gameSession := "", &httpStatus := 0) {
     global RC_ENABLED, RC_UID, RUN_ID
     if !RC_ENABLED
         return false
@@ -338,8 +338,10 @@ RC_PublishRuntimeSnapshot(dataUri, capturedAt, reason := "", width := 0, height 
     ; PATCH 回應只取時間戳，避免伺服器把剛上傳的整張 JPEG 再傳回來。
     url .= "&mask.fieldPaths=latestScreenshotAt"
     r := RC_HttpRequest("PATCH", url, body)
+    ; 僅將狀態碼交給補拍排程。用 INFO 避免網路失敗又觸發桌面錯誤截圖和重送。
+    httpStatus := r.status
     if !r.ok {
-        RC_Log("Runtime snapshot patch failed: " r.msg, "WARN")
+        RC_Log("Runtime snapshot patch failed: HTTP " httpStatus, "INFO")
         return false
     }
     return true
@@ -1741,6 +1743,12 @@ RC_PatchDirectHeartbeat(state, nowMs) {
         . "|effectiveServerScheduleEnabled|effectiveRuntimeDiagnosticsEnabled|effectiveMaintenanceEnabled"
     ; 進度只附在既有直連心跳，不新增文件、讀取或更新頻率。
     global LRM_CONTROL, LRM_BLOCKED, __REWARD_MONITOR_ACTIVE
+    ; 隨原有心跳回報最近一張已確認的圖和採樣狀態，不額外寫入或傳送 OCR 內容。
+    global __RUNTIME_PREVIEW
+    preview := __RUNTIME_PREVIEW
+    details["previewStatus"] := preview.status
+    details["previewStatusAt"] := preview.statusAt
+    details["previewLastOkAt"] := preview.lastOkAt
     details["lrmControl"] := LRM_CONTROL
     details["lrmBlocked"] := LRM_BLOCKED
     global LRM_RESCUE

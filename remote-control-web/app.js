@@ -1,6 +1,6 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-app.js";
 import { attachMaintenanceUI, maintenanceViewModel } from "./game-maintenance-view.js?v=maintenance-preview-v3";
-import { companyView, assertCompanyReady, companyRequestUpdate, companyRequestStatus, directOptions } from "./direct-client.js?v=20261231-rescue";
+import { companyView, assertCompanyReady, companyRequestUpdate, companyRequestStatus, directOptions } from "./direct-client.js?v=20261231-preview";
 import {
   collection,
   doc,
@@ -30,7 +30,7 @@ const COMMAND_HISTORY_LIMIT = 30;
 const SETTINGS_SCHEMA_VERSION = 1;
 const SUPPORTED_SERVERS = ["America", "Europe", "Asia", "HMT(HK,MO,TW)", "SEA"];
 const MAX_REMOTE_SERVERS = SUPPORTED_SERVERS.length;
-const WEB_BUILD = "pages-20261231-rescue";
+const WEB_BUILD = "pages-20261231-preview";
 
 const app = initializeApp(FIREBASE_CONFIG);
 const db = getFirestore(app);
@@ -132,10 +132,14 @@ let sendingState = "";
 let commandError = null;
 let renderedScreenshotKey = "";
 let selectedMediaClientId = "";
+let selectedMediaSession = "";
 let selectedMediaData = null;
+let removedMediaAt = 0;
 let stopSelectedMediaListener = null;
-// 同裝置手動重讀也會換訂閱，舊回呼不可把上一張圖重新設為可點擊。
-let mediaGeneration = 0;
+let stopClientListener = null;
+let clientConnection = "等待裝置清單同步";
+let mediaConnection = "";
+let missingPreviewSince = 0, lastPreviewRepairAt = 0;
 let staleCleanupSweepRunning = false;
 let maintenanceNotice = "";
 let activeView = ["overview", "diagnostics", "settings"].includes(location.hash.slice(1))
@@ -729,52 +733,114 @@ function setActiveView(view, updateHash = true) {
   renderSelectedClient();
 }
 
+// 退避依控制查詢或裝置分開保存，與當次監聽生命週期無關。切頁、重讀和
+// 背景暫停都可取消計時器，但回來時仍須等到原期限。正常連線可隨時手動重讀。
+const retryByTarget = new Map();
+function watchServer(ref, receive, waiting) {
+  const target = ref === clientsQuery ? clientsQuery : selectedMediaClientId;
+  let generation = 0, retryTimer, unsubscribe, serverSince = 0;
+  // 穩定期結束時可能是使用者切頁，也可能是 SDK 改用快取或監聽終止。
+  // 三種情境都只在確實同步一分鐘後清除舊的重試級距。
+  function endServerPeriod() {
+    if (serverSince && Date.now() - serverSince >= 60000) retryByTarget.delete(target);
+    serverSince = 0;
+  }
+  function connect() {
+    const current = ++generation;
+    unsubscribe = onSnapshot(ref, { includeMetadataChanges: true }, snap => {
+      if (generation !== current) return;
+      if (snap.metadata?.fromCache || snap.metadata?.hasPendingWrites) {
+        endServerPeriod();
+        waiting("等待伺服器同步");
+        return;
+      }
+      if (!serverSince) serverSince = Date.now();
+      receive(snap);
+    }, error => {
+      if (generation !== current) return;
+      generation++;
+      unsubscribe?.();
+      endServerPeriod();
+      const denied = ["permission-denied", "unauthenticated"].includes(error.code);
+      const delay = denied ? 300 : retryByTarget.get(target)?.nextDelay || 10;
+      const reason = denied ? "讀取權限不足，五分鐘後重試" :
+        `連線中斷（${error.code || "讀取失敗"}），將自動重試`;
+      retryByTarget.set(target, { until: Date.now() + delay * 1000, nextDelay: Math.min(80, delay * 2), reason, denied });
+      retryTimer = window.setTimeout(connect, delay * 1000);
+      waiting(reason, denied);
+    });
+  }
+  const retry = retryByTarget.get(target);
+  const remaining = retry ? retry.until - Date.now() : 0;
+  if (remaining > 0) {
+    retryTimer = window.setTimeout(connect, remaining);
+    waiting(retry.reason, retry.denied);
+  } else connect();
+  return () => {
+    generation++;
+    endServerPeriod();
+    window.clearTimeout(retryTimer);
+    unsubscribe?.();
+  };
+}
+
 function startSelectedMediaSubscription(force = false) {
   const id = pcDropdown.value;
-  // 只有使用者真的正在看總覽時才維持 media listener；背景分頁不消耗
-  // 每分鐘快照的 Firestore reads / outbound data transfer。
   const client = selectedClientData();
-  if (activeView !== "overview" || document.hidden || client?.directControlVersion !== 2 ||
-      !client.effectiveRuntimeDiagnosticsEnabled || !isClientOnline(client)) {
-    mediaGeneration++;
-    if (stopSelectedMediaListener) stopSelectedMediaListener();
-    stopSelectedMediaListener = null;
-    selectedMediaClientId = "";
-    selectedMediaData = null;
-    renderedScreenshotKey = "";
-    renderSnapshot();
-    return;
-  }
-  if (!force && id && selectedMediaClientId === id && stopSelectedMediaListener) return;
+  const valid = client?.directControlVersion === 2 && client.directSession && client.uid === id &&
+    client.effectiveRuntimeDiagnosticsEnabled && isClientOnline(client);
+  const changed = id !== selectedMediaClientId || client?.directSession !== selectedMediaSession;
+  const visible = valid && !clientConnection && activeView === "overview" && !document.hidden;
+  if (visible && !force && !changed && stopSelectedMediaListener) return;
 
-  const generation = ++mediaGeneration;
-  if (stopSelectedMediaListener) stopSelectedMediaListener();
+  missingPreviewSince = 0;
+  stopSelectedMediaListener?.();
   stopSelectedMediaListener = null;
-  selectedMediaClientId = id || "";
-  selectedMediaData = null;
-  renderedScreenshotKey = "";
-
-  // 清空選點和舊畫面再等待新訂閱，避免重讀後沿用同一時間戳的選點。
+  // 重讀或切頁保留同輪安全圖片，停止接收新圖時一律撤銷點擊。換輪、離線、停用則清除。
+  if (!valid || changed) {
+    selectedMediaClientId = valid ? id : "";
+    selectedMediaSession = valid ? client.directSession : "";
+    selectedMediaData = null;
+    removedMediaAt = 0;
+    renderedScreenshotKey = "";
+  }
+  mediaConnection = valid ? "等待快照同步" : "";
   renderSnapshot();
-  if (!id) return;
+  if (!visible) return;
 
-  const mediaRef = doc(db, COLLECTION, `${id}${MEDIA_DOC_SUFFIX}`);
-  stopSelectedMediaListener = onSnapshot(
-    mediaRef,
-    (snap) => {
-      if (generation !== mediaGeneration || pcDropdown.value !== id) return;
-      selectedMediaData = snap.exists() ? snap.data() : null;
-      refreshMeta();
-      renderSnapshot();
-    },
-    (e) => {
-      if (generation !== mediaGeneration || pcDropdown.value !== id) return;
-      selectedMediaData = null;
-      renderedScreenshotKey = "";
-      renderSnapshot();
-      snapshotMeta.textContent = `讀取快照失敗：${e.message}`;
-    },
-  );
+  // 文件刪除、授權撤回及身分不符都使既有畫面失效，同時清除裝置詳細狀態的時間。
+  function revokeMedia(reason) {
+    removedMediaAt = Math.max(removedMediaAt, Number(selectedMediaData?.latestScreenshotAt || 0));
+    selectedMediaData = null;
+    mediaConnection = reason;
+    refreshMeta();
+    renderSnapshot();
+  }
+  const ref = doc(db, COLLECTION, `${id}${MEDIA_DOC_SUFFIX}`);
+  stopSelectedMediaListener = watchServer(ref, snap => {
+    const next = snap.exists() ? snap.data() : null;
+    const at = Number(next?.latestScreenshotAt);
+    const last = Number(selectedMediaData?.latestScreenshotAt || 0);
+    if (!next) return revokeMedia("等待裝置上傳新畫面");
+    if (next.clientUid !== id || next.gameSession !== selectedMediaSession || next.docKind !== "game-window-v2")
+      return revokeMedia("裝置或執行輪次不符，等待本輪新畫面");
+    if (!Number.isSafeInteger(at) || at > Date.now() + 30000 ||
+        at <= removedMediaAt || !validPreviewImage(next.latestScreenshotDataUri)) {
+      mediaConnection = "等待本輪有效的遊戲畫面";
+    } else if (at === last && next.latestScreenshotDataUri !== selectedMediaData.latestScreenshotDataUri) {
+      // 同一時戳不能指向不同圖片，否則畫面上的舊座標可能套到另一個畫面。
+      mediaConnection = "圖片時間不一致，等待新畫面";
+    } else if (at >= last) {
+      selectedMediaData = next;
+      mediaConnection = "";
+    }
+    refreshMeta();
+    renderSnapshot();
+  }, (reason, denied) => {
+    if (denied) return revokeMedia(reason);
+    mediaConnection = reason;
+    renderSnapshot();
+  });
 }
 
 // 只有本輪 RUN 的裝置回報可以代表 LRMCAI 進度。ACK 只確認命令已收件，
@@ -1041,7 +1107,9 @@ function pageFlow(data) {
   let reason = "";
   const bridgeDown = bridge && (bridge.enabled !== true || !Number.isFinite(bridge.heartbeatAt)
     || Date.now() - bridge.heartbeatAt > 150000 || bridge.heartbeatAt > Date.now() + 30000);
-  if (bridgeDown) {
+  if (clientConnection) {
+    reason = clientConnection;
+  } else if (bridgeDown) {
     reason = "控制橋接已中斷，請先恢復橋接連線。";
   } else if (!isClientOnline(data)) {
     reason = "裝置離線，請先在電腦上啟動腳本。";
@@ -1135,8 +1203,8 @@ function renderClients(refreshSelected = true) {
     pcDropdown.value = keep;
   }
 
-  statusMsg.textContent = `可見 ${rows.length} 台，在線 ${onlineCount} 台`
-    + (maintenanceNotice ? `｜${maintenanceNotice}` : "");
+  statusMsg.textContent = clientConnection || (`可見 ${rows.length} 台，在線 ${onlineCount} 台`
+    + (maintenanceNotice ? `｜${maintenanceNotice}` : ""));
   startSelectedMediaSubscription();
   if (refreshSelected || keep !== pcDropdown.value) renderSelectedClient();
   else {
@@ -1306,9 +1374,51 @@ const tapHint = document.getElementById("tapHint");
 const tapMark = document.getElementById("tapMark");
 let aim = null;
 let sentFrame = "";
+function validPreviewImage(uri) {
+  return typeof uri === "string" && uri.length <= 140000 && /^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(uri);
+}
+
+// 心跳與圖片分開送達。僅讓本輪且不早於圖片的失敗原因覆蓋圖說；
+// 若心跳已確認有更新的圖，舊圖先轉唯讀，不把舊圖當成本次擷取結果。
+function previewNotice(client, capturedAt) {
+  if (clientConnection) return clientConnection;
+  if (!client.directSession || client.directSession !== selectedMediaSession) return mediaConnection;
+  const statusAt = client.previewStatusAt;
+  if (Number.isSafeInteger(statusAt) && statusAt > 0 && statusAt >= capturedAt && statusAt <= Date.now() + 30000) {
+    const reasons = {
+      CAPTURE: "暫時無法擷取遊戲視窗", OCR: "尚未辨識出可顯示的遊戲畫面",
+      PRIVACY: "隱私保護已攔截本次畫面", IMAGE: "遊戲圖片處理失敗",
+      UPLOAD: "遊戲圖片上傳失敗", BUSY: "裝置忙碌中", WAITING: "等待遊戲畫面就緒",
+    };
+    if (Object.hasOwn(reasons, client.previewStatus))
+      return [mediaConnection, reasons[client.previewStatus]].filter(Boolean).join(" · ");
+  }
+  if (mediaConnection) return mediaConnection;
+  if (Number.isSafeInteger(client.previewLastOkAt) && client.previewLastOkAt > capturedAt &&
+      client.previewLastOkAt <= Date.now() + 30000) return "等待已上傳的新畫面同步";
+  return "";
+}
+
+// 只有同一輪的成功心跳能證明圖片監聽漏掉新文件。留 15 秒讓兩種快照
+// 自然同步，每頁五分鐘最多補訂閱一次。舊版、背景、權限退避與已撤回的圖片不補讀。
+function recoverMissingPreview() {
+  const now = Date.now(), client = selectedClientData();
+  const expected = client?.previewLastOkAt;
+  if (!stopSelectedMediaListener || clientConnection || client?.directSession !== selectedMediaSession ||
+      !Number.isSafeInteger(expected) || expected <= Math.max(removedMediaAt, selectedMediaData?.latestScreenshotAt || 0) ||
+      expected > now + 30000 || expected <= lastPreviewRepairAt || retryByTarget.get(selectedMediaClientId)?.until > now) {
+    missingPreviewSince = 0;
+    return;
+  }
+  if (!missingPreviewSince) missingPreviewSince = now;
+  if (now - missingPreviewSince < 15000 || now - lastPreviewRepairAt < 300000) return;
+  lastPreviewRepairAt = now;
+  startSelectedMediaSubscription(true);
+}
+
 function previewReadOnly(client, capturedAt) {
   // 命令回覆和新圖走不同文件。即使先收到回覆，救援前的圖片仍只能查看。
-  return Date.now() - capturedAt > 180000 ||
+  return Boolean(previewNotice(client, capturedAt)) || Date.now() - capturedAt > 180000 ||
     (client.desiredState === "RESCUE" && client.directCommandSession === client.directSession &&
       toMillis(client.commandUpdatedAt) >= capturedAt);
 }
@@ -1384,7 +1494,7 @@ function renderSnapshot() {
     snapshotPlaceholder.textContent = client.directControlVersion !== 2 ? "裝置更新至 5.50 後才會回傳遊戲畫面。"
       : !client.effectiveRuntimeDiagnosticsEnabled ? "這台電腦已停用診斷快照。"
         : !isClientOnline(client) ? "裝置離線，已隱藏先前的畫面。" : "等待本輪遊戲畫面。登入、敏感資訊及無法驗證的畫面不會上傳。";
-    snapshotMeta.textContent = "只顯示鳴潮視窗，已裁去 UID 區域。";
+    snapshotMeta.textContent = previewNotice(client, 0) || "只顯示鳴潮視窗，已裁去 UID 區域。";
     return;
   }
 
@@ -1393,17 +1503,6 @@ function renderSnapshot() {
   const reason = String(readField(data, "latestScreenshotReason", "") || "定時快照");
   const width = toInteger(readField(data, "latestScreenshotWidth", 0), 0);
   const height = toInteger(readField(data, "latestScreenshotHeight", 0), 0);
-
-  if (dataUri.length > 140000 || !/^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(dataUri)) {
-    showTap("");
-    renderedScreenshotKey = "";
-    latestScreenshot.hidden = true;
-    latestScreenshot.removeAttribute("src");
-    snapshotPlaceholder.hidden = false;
-    snapshotPlaceholder.textContent = "裝置尚未上傳畫面；請確認即時診斷已啟用。";
-    snapshotMeta.textContent = "尚未收到快照。";
-    return;
-  }
 
   const nextKey = `${pcDropdown.value}:${capturedAt}:${dataUri.length}`;
   if (renderedScreenshotKey !== nextKey) {
@@ -1415,7 +1514,7 @@ function renderSnapshot() {
   snapshotPlaceholder.hidden = true;
   const old = previewReadOnly(client, capturedAt);
   snapshotMeta.classList.toggle("preview-stale", old);
-  const caption = old ? "上次畫面，僅供查看" : reason;
+  const caption = old ? [previewNotice(client, capturedAt), "上次畫面，僅供查看"].filter(Boolean).join(" · ") : reason;
   snapshotMeta.textContent = `${caption} · ${fmtTs(capturedAt)}（${fmtAge(capturedAt)}）${width && height ? ` · ${width}×${height}` : ""}`;
 }
 
@@ -2325,32 +2424,45 @@ async function reconcileClientHistory(id) {
 }
 
 function startClientListener() {
-  return onSnapshot(
-    clientsQuery,
-    (snap) => {
-      const observedNow = Date.now();
-      const selectedIdBefore = pcDropdown.value;
-      const changes = snap.docChanges();
-      changes.forEach((change) => {
-        if (change.type === "removed") {
-          cache.delete(change.doc.id);
-          clientLastObservedChangeAt.delete(change.doc.id);
-          staleCleanupRetryAfter.delete(change.doc.id);
-        } else {
-          cache.set(change.doc.id, companyView(change.doc.data()));
-          clientLastObservedChangeAt.set(change.doc.id, observedNow);
-        }
-      });
-      renderClients(changes.some((change) => change.doc.id === selectedIdBefore));
-
-      void cleanupStaleClients();
-      const selectedId = pcDropdown.value;
-      if (selectedId) void reconcileClientHistory(selectedId);
-    },
-    (e) => {
-      statusMsg.textContent = `即時監聽失敗：${e.message}`;
-    },
-  );
+  if (document.hidden) {
+    stopClientListener?.();
+    stopClientListener = null;
+    clientConnection = "等待裝置清單同步";
+    renderClients();
+    return;
+  }
+  if (stopClientListener) return;
+  stopClientListener = watchServer(clientsQuery, snap => {
+    // 重連前可能漏掉刪除事件，快取轉為伺服器資料時也可能只有 metadata 改變。
+    // 直接核對同次查詢已有的文件，不執行額外讀取。
+    const reconnecting = Boolean(clientConnection);
+    clientConnection = "";
+    const observedNow = Date.now();
+    const selectedIdBefore = pcDropdown.value;
+    const changes = reconnecting ? snap.docs.map(doc => ({ type: "added", doc })) : snap.docChanges();
+    if (reconnecting) {
+      const ids = new Set(snap.docs.map(doc => doc.id));
+      for (const id of cache.keys()) if (!ids.has(id)) changes.push({ type: "removed", doc: { id } });
+    }
+    changes.forEach((change) => {
+      if (change.type === "removed") {
+        cache.delete(change.doc.id);
+        clientLastObservedChangeAt.delete(change.doc.id);
+        staleCleanupRetryAfter.delete(change.doc.id);
+      } else {
+        cache.set(change.doc.id, companyView(change.doc.data()));
+        clientLastObservedChangeAt.set(change.doc.id, observedNow);
+      }
+    });
+    renderClients(reconnecting || changes.some((change) => change.doc.id === selectedIdBefore));
+    void cleanupStaleClients();
+    const selectedId = pcDropdown.value;
+    if (selectedId) void reconcileClientHistory(selectedId);
+  }, (reason, denied) => {
+    if (denied) cache.clear();
+    clientConnection = "裝置清單" + reason;
+    renderClients();
+  });
 }
 
 function commandValidationError(result, message) {
@@ -2715,7 +2827,7 @@ for (const tab of viewTabs) {
   });
 }
 window.addEventListener("hashchange", () => setActiveView(location.hash.slice(1), false));
-document.addEventListener("visibilitychange", () => startSelectedMediaSubscription());
+document.addEventListener("visibilitychange", startClientListener);
 
 
 settingsForm.addEventListener("submit", (event) => void saveRemoteSettings(event));
@@ -2770,6 +2882,7 @@ window.setInterval(() => {
   setButtonsDisabled(sending);
   renderCommandStatus();
   if (activeView === "overview" && !document.hidden) {
+    recoverMissingPreview();
     renderRescue();
     renderSnapshot();
     renderDeviceSummary();

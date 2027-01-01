@@ -161,8 +161,8 @@ global WUTHERING_STARTUP_WAIT_SEC := 45
 global WUTHERING_UPDATE_RECOVERY_WAIT_SEC := 300
 global WUTHERING_NO_WINDOW_TOLERANCE := 3
 global WUTHERING_NO_WINDOW_RESTART_SEC := 180
-global PAYLOAD_BUILD_VERSION := "5.57"
-global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.71"
+global PAYLOAD_BUILD_VERSION := "5.60"
+global PAYLOAD_BOOTSTRAP_LAUNCHER_VERSION := "5.74"
 global LAST_INPUT_ACTIVATION_FAILURE_CODE := ""
 global LAST_INPUT_ACTIVATION_FAILURE_DETAIL := ""
 global SERVER_SCHEDULE_ENABLED := false
@@ -212,6 +212,8 @@ global __RUNTIME_DIAGNOSTICS_ACTIVE := false
 global __RUNTIME_SNAPSHOT_BUSY := false
 global __RUNTIME_LAST_ERROR_SNAPSHOT_TICK := 0
 global __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK := 0
+; 只記錄本輪已驗證遊戲預覽的時間與固定狀態碼，不保留敏感文字或桌面圖。
+global __RUNTIME_PREVIEW := {status:"WAITING",statusAt:0,lastOkAt:0,retryAt:0,failures:0}
 global __RUNTIME_ERROR_SNAPSHOT_PENDING := false
 global __RUNTIME_PENDING_REASON := ""
 global __CLEAN_FINAL_EXIT_REQUESTED := false
@@ -1636,6 +1638,9 @@ SetSoftPauseClockState(isPaused, nowTick := 0) {
     previousCritical := Critical("On")
     try {
         if isPaused {
+            ; 驗服中可能在 Sleep 等待使用者繼續，不能等到整段驗服返回才解除置頂。
+            if IsObject(GameInputPin.active)
+                GameInputPin.active.Release()
             if (__SOFT_PAUSE_STARTED_TICK = 0)
                 __SOFT_PAUSE_STARTED_TICK := nowTick
         } else if (__SOFT_PAUSE_STARTED_TICK > 0) {
@@ -4606,10 +4611,11 @@ WaitGameReadyAfterConnect(hwnd, loadingGraceSec := 150, generationNonce := -1, c
             if generationNonce < 0
                 io.token := token
             if io.Foreground() != hwnd {
-                ; 不以 Windows 的回傳值認定已切換；下一輪重新核對視窗、前景及最新畫面。
-                if generationNonce < 0 && confirmedToken != "" && !io.foregroundRequested
-                    && io.TryRequestForeground(confirmedToken)
-                    WriteLog("鳴潮連接：已確認區服，已向 Windows 請求切回遊戲前景一次。")
+                if waitReason != "background"
+                    WriteLog("鳴潮連接：遊戲仍在背景，當前前景 " io.ForegroundInfo(),"INFO",false)
+                ; 每一輪都以實際前景為準。提出請求後一律回到外層重新核對，不能沿用背景畫面。
+                if generationNonce < 0 && confirmedToken != "" && io.TryRequestForeground(confirmedToken)
+                    WriteLog("鳴潮連接：已確認區服，暫時置頂並嘗試切回遊戲前景 " io.foregroundAttempts "/3。")
                 else if waitReason != "background"
                     WriteLog("鳴潮連接：等待遊戲取得前景，不在背景點擊。")
                 waitReason := "background"
@@ -4619,23 +4625,39 @@ WaitGameReadyAfterConnect(hwnd, loadingGraceSec := 150, generationNonce := -1, c
                 WriteLog("鳴潮連接：已確認遊戲回到前景，重新辨識按鈕與區服。")
             ; 平日暫停未必變更維護版本，另比對軟暫停累計時間，涵蓋覆核途中已恢復的情況。
             pausedMs := __SOFT_PAUSE_TOTAL_MS
-            allowed := GM_BeforeConnect()
-            if allowed {
-                ; 切服成功的 STEP 提示即使只佔畫面中央，也會擋住全視窗取樣。先收起本腳本的提示，
-                ; 再重新列舉視窗。其他視窗、彈窗或新出現的遮擋仍由原守門攔下。
-                if TOOLTIP_UNTIL_TICK
-                    ClearTipIfMatched(TOOLTIP_UNTIL_TICK)
-                obs := io.Observe(true)
-                if !IsObject(obs.candidate) {
-                    reason := obs.HasOwnProp("reason") ? obs.reason : "no_button"
-                    if waitReason != reason
-                        WriteLog("鳴潮連接：尚未取得可安全點擊的按鈕，原因=" reason
-                            (obs.HasOwnProp("detail") ? "，" obs.detail : ""))
-                    waitReason := reason
-                    continue
+            allowed := GM_BeforeConnect(), pin := 0
+            try {
+                if allowed {
+                    ; 切服後先移除腳本自己的提示。遊戲已在前景仍可能被浮窗覆蓋，
+                    ; 本機啟動才短暫置頂，保留到重驗區服、第二次按鈕取樣與送出完成。
+                    if TOOLTIP_UNTIL_TICK
+                        ClearTipIfMatched(TOOLTIP_UNTIL_TICK)
+                    if generationNonce < 0 {
+                        if io.sent || io.Intent() != "RUN" || !io.Alive() || io.token != GM_LoginScheduleToken()
+                            || GetWutheringGameHwnd() != hwnd || io.Foreground() != hwnd || !io.InputQuiescent()
+                            continue
+                        pin := GameInputPin(hwnd,io.pid)
+                        io.inputPin := pin
+                        if io.Foreground() != hwnd || io.Intent() != "RUN" || !io.InputQuiescent()
+                            continue
+                    }
+                    ; 置頂不代表沒有遮擋，照常查整個可見客戶區及點擊落點。
+                    obs := io.Observe(true)
+                    if !IsObject(obs.candidate) {
+                        reason := obs.HasOwnProp("reason") ? obs.reason : "no_button"
+                        if waitReason != reason
+                            WriteLog("鳴潮連接：尚未取得可安全點擊的按鈕，原因=" reason
+                                (obs.HasOwnProp("detail") ? "，" obs.detail : ""),"INFO",false)
+                        waitReason := reason
+                        continue
+                    }
                 }
+                connected := allowed && io.Confirm(obs)
+            } finally {
+                if IsObject(pin)
+                    pin.Release()
             }
-            if !allowed || !io.Confirm(obs) {
+            if !connected {
                 if generationNonce < 0 && !io.sent && (RC_IsPaused() || pausedMs != __SOFT_PAUSE_TOTAL_MS)
                     && io.Intent() != "STOP" && schedule = GMHost_ScheduleKey(GM_CONTROLLER) {
                     Sleep 0
@@ -4720,7 +4742,7 @@ ClickWutheringClientPointForInput(hwnd, clientPointX, clientPointY, context := "
 
     target := "ahk_id " hwnd
     oldMouseMode := A_CoordModeMouse
-    topmostPulse := false
+    topmostPulse := 0
     try {
         expectedGamePid := WinGetPID(target)
         expectedGameProcess := StrLower(WinGetProcessName(target))
@@ -4780,8 +4802,7 @@ ClickWutheringClientPointForInput(hwnd, clientPointX, clientPointY, context := "
         }
 
         try {
-            WinSetAlwaysOnTop(1, target)
-            topmostPulse := true
+            topmostPulse := GameInputPin(hwnd,expectedGamePid)
         } catch as e {
             WriteLog("遊戲座標點擊：暫時置頂失敗，仍嘗試強化前景切換 | " e.Message, "WARN")
         }
@@ -4872,6 +4893,8 @@ ClickWutheringClientPointForInput(hwnd, clientPointX, clientPointY, context := "
                     " screen=" clickX "," clickY " | context=" context, "WARN")
                 return false
             }
+            if IsObject(topmostPulse) && topmostPulse.released
+                return false
             if IsObject(finalInputGuard) && !finalInputGuard.Call()
                 return false
             if (inputAction = "wheel_up")
@@ -4903,8 +4926,8 @@ ClickWutheringClientPointForInput(hwnd, clientPointX, clientPointY, context := "
         WriteLog("遊戲座標點擊失敗：" e.Message " | context=" context, "WARN")
         return false
     } finally {
-        if (topmostPulse && WinExist(target))
-            try WinSetAlwaysOnTop(0, target)
+        if IsObject(topmostPulse)
+            topmostPulse.Release()
         CoordMode("Mouse", oldMouseMode)
     }
 }
@@ -9499,18 +9522,18 @@ StartRuntimeDiagnostics() {
     }
     diagDir := ResolveRuntimeDiagnosticsDir()
     EnvSet("WUTHERING_DIAGNOSTICS_DIR", diagDir)
-    try DirCreate(diagDir)
-    catch as e {
-        WriteLog("建立即時診斷資料夾失敗: " e.Message, "WARN")
-        return false
+    ; 本機桌面診斷目錄不可寫時，仍須啟動獨立的記憶體遊戲圖或執行停用清圖。
+    ; 保留定時本機存檔，待目錄恢復時不必重啟腳本。
+    migrated := 0, staleTempDeleted := 0
+    try {
+        DirCreate(diagDir)
+        try migrated := RuntimeFiles_MigrateLegacyDiagnosticImages()
+        try migrated += RuntimeFiles_MigrateLegacyPayloadImages()
+        try staleTempDeleted := RuntimeFiles_DeleteStaleTempImages(24)
+        try RuntimeFiles_PruneDiagnosticImages(RUNTIME_DIAGNOSTICS_ERROR_KEEP_COUNT)
+    } catch as e {
+        WriteLog("本機診斷資料夾暫時不可用: " e.Message, "INFO")
     }
-
-    migrated := 0
-    staleTempDeleted := 0
-    try migrated := RuntimeFiles_MigrateLegacyDiagnosticImages()
-    try migrated += RuntimeFiles_MigrateLegacyPayloadImages()
-    try staleTempDeleted := RuntimeFiles_DeleteStaleTempImages(24)
-    try RuntimeFiles_PruneDiagnosticImages(RUNTIME_DIAGNOSTICS_ERROR_KEEP_COUNT)
 
     if !RUNTIME_DIAGNOSTICS_ENABLED {
         if REMOTE_CONTROL_ACTIVE && RCSH_TRANSPORT = "firestore"
@@ -9523,6 +9546,9 @@ StartRuntimeDiagnostics() {
     ; 設定重載不清掉最後送出時間，避免連續切換設定繞過一分鐘限制。
     intervalMs := Max(60000, RUNTIME_DIAGNOSTICS_INTERVAL_SEC * 1000)
     SetTimer(RuntimeSnapshotTick, intervalMs)
+    ; 遠端預覽不依賴本機桌面圖成功。獨立計時器與本機呼叫共用同一個節流判斷。
+    if REMOTE_CONTROL_ACTIVE && RCSH_TRANSPORT = "firestore"
+        SetTimer(RuntimePreviewDue,-800)
     SetTimer(() => CaptureRuntimeSnapshot("啟動／設定完成", false), -800)
     try FileDelete(diagDir "\latest_preview.mp4")
     WriteLog("即時診斷已啟動，每 " RUNTIME_DIAGNOSTICS_INTERVAL_SEC " 秒更新畫面 | 圖片資料夾=" diagDir
@@ -9531,8 +9557,10 @@ StartRuntimeDiagnostics() {
 }
 
 StopRuntimeDiagnostics() {
-    global __RUNTIME_DIAGNOSTICS_ACTIVE, LRM_PREVIEW
+    global __RUNTIME_DIAGNOSTICS_ACTIVE, LRM_PREVIEW, __RUNTIME_PREVIEW
     __RUNTIME_DIAGNOSTICS_ACTIVE := false
+    ; 換新物件使正在辨識的舊回呼失效；跨設定重載仍保留全域的成功冷卻。
+    __RUNTIME_PREVIEW := {status:"WAITING",statusAt:0,lastOkAt:0,retryAt:0,failures:0}
     try SetTimer(RuntimeSnapshotTick, 0)
     try SetTimer(RuntimeErrorSnapshotTick, 0)
     try SetTimer(RuntimePreviewDue, 0)
@@ -9615,7 +9643,9 @@ LrmVerifiedFrame(hwnd,api := 0) {
     identity := GMHost_GameIdentityKey(hwnd)
     if !identity
         return 0
-    frame := CaptureVerifiedGameClient(hwnd)
+    ; PrintWindow 可能丟例外，與取不到有效像素一樣，僅能轉到同一已驗證視窗的備援。
+    frame := 0
+    try frame := CaptureVerifiedGameClient(hwnd)
     if !LrmRescue.HasPixels(frame) {
         if !IsObject(api)
             api := LrmLocal()
@@ -9633,7 +9663,8 @@ GamePreviewCrop(frame) {
     return frame.Crop(0,0,frame.width,Floor(frame.height*0.85))
 }
 
-GamePreviewSafeText(blocks,hasHud := false) {
+GamePreviewSafeText(blocks,hasHud := false,&noText := false) {
+    noText := false
     ; 若辨識結果沒有文字，以遊戲 HUD 佐證；異常回傳、完全沒有畫面證據都不公開。
     ; 讀到文字的選單和教學不必同時命中主畫面模板。任何敏感標記都優先阻擋。
     if !(blocks is Array)
@@ -9641,13 +9672,16 @@ GamePreviewSafeText(blocks,hasHud := false) {
     combined := ""
     for block in blocks
         combined .= RegExReplace(block.text,"\s+","")
-    if combined = ""
+    noText := combined = ""
+    if noText
         return hasHud
     ; UID、登入及驗證碼提示可能分散在相鄰文字框，合併後再比對。
     return !RegExMatch(combined,"i)UID|[0-9]{7,}|[點点][擊击](連接|连接)|密[碼码]|驗證碼|验证码|登[入錄录]|[帳账][號号]|@|password|sign[-_]?in|log[-_]?in|verificationcode")
 }
 
-PublishVerifiedGamePreview() {
+PublishVerifiedGamePreview(&status := "",&httpStatus := 0) {
+    global __RUNTIME_PREVIEW
+    state := __RUNTIME_PREVIEW, status := "WAITING"
     global GM_CONTROLLER, RUN_ID, __RUNTIME_DIAGNOSTICS_ACTIVE, REMOTE_CONTROL_ACTIVE
     ; 必須寫回 LrmManualTap 讀取的同一份參照，不能在函式內建立同名區域變數。
     global LRM_PREVIEW, LRM_LAST_INPUT
@@ -9658,6 +9692,7 @@ PublishVerifiedGamePreview() {
     if !REMOTE_CONTROL_ACTIVE || !__RUNTIME_DIAGNOSTICS_ACTIVE || !IsObject(GM_CONTROLLER)
         || GM_CONTROLLER.state.phase != "READY" || __RESTART_IN_PROGRESS || REMOTE_STOP_IN_PROGRESS
         return false
+    status := "CAPTURE"
     hwnd := GMHost_GetManagedGameHwnd()
     if !hwnd || !GetInteractiveDesktopState().ok
         return false
@@ -9669,24 +9704,29 @@ PublishVerifiedGamePreview() {
         return false
 
     ; 同一張遊戲影像先裁掉下方兩角，再辨識、壓縮和保存點擊參照圖。
-    capturedTick := MonotonicTickMs(), capturedAt := RC_UnixMs()
+    capturedTick := MonotonicTickMs(), capturedAt := RC_UnixMs(), status := "IMAGE"
     safe := GamePreviewCrop(frame)
     png := ImagePutEncodedBuffer({Buffer:safe},"png")
+    status := "OCR"
     if !IsObject(GM_CONTROLLER.ocrEngine)
         GM_CONTROLLER.ocrEngine := RapidOcr()
     blocks := GM_CONTROLLER.ocrEngine.ocr_from_binary(png,png.Size,0,true)
-    hasHud := false
-    if blocks is Array && !blocks.Length {
-        ; 沒有文字才在本機比對原圖的主畫面圖示。下方區帶不進入 JPEG 或點擊座標。
+    ; RapidOcr 的 DLL 失敗時回傳一般空陣列，成功但無字才會得到空 OcrResult。
+    ; 只有後者（含純空白文字框）可以用本機 HUD 佐證。敏感內容永遠不能以 HUD 放行。
+    if !(blocks is RapidOcr.OcrResult)
+        return false
+    if !GamePreviewSafeText(blocks,false,&noText) {
+        if !noText {
+            status := "PRIVACY"
+            return false
+        }
         normalized := frame.width = 1280 && frame.height = 720 ? frame
             : ImagePutBuffer({Buffer:frame,scale:[1280,720]})
         hud := normalized.Crop(780,580,500,140)
-        hasHud := IsValidImagePutSearchHit(hud.ImageSearch(A_ScriptDir "\icon_main.png",100),hud)
+        if !IsValidImagePutSearchHit(hud.ImageSearch(A_ScriptDir "\icon_main.png",100),hud)
+            return false
     }
-    if !GamePreviewSafeText(blocks,hasHud) {
-        WriteLog("網頁遊戲圖略過：" (blocks is Array && !blocks.Length ? "無文字且無法確認 HUD" : "敏感畫面或辨識異常"),"INFO")
-        return false
-    }
+    status := "IMAGE"
     ; 壓低兩個常開頁面的最壞出口流量，保留觸控座標比例。畫面太複雜時逐級縮小。
     maxWidth := Min(safe.width,RUNTIME_DIAGNOSTICS_MAX_WIDTH,640)
     for width in [maxWidth,480,360,280] {
@@ -9695,14 +9735,22 @@ PublishVerifiedGamePreview() {
         height := Round(safe.height*width/safe.width)
         jpeg := ImagePutBase64({Buffer:safe,scale:[width,height]},"jpg",
             A_Index=1 ? RUNTIME_DIAGNOSTICS_JPEG_QUALITY : 30)
-        if StrLen(jpeg) > 46000
+        if !jpeg || StrLen(jpeg) > 46000
             continue
-        if !__RUNTIME_DIAGNOSTICS_ACTIVE || GMHost_GameIdentityKey(hwnd) != identity
-            || GM_CONTROLLER.state.phase != "READY" || __RESTART_IN_PROGRESS || REMOTE_STOP_IN_PROGRESS
+        status := "CAPTURE"
+        if state != __RUNTIME_PREVIEW || !__RUNTIME_DIAGNOSTICS_ACTIVE || !REMOTE_CONTROL_ACTIVE
+            || GMHost_GetManagedGameHwnd() != hwnd || GMHost_GameIdentityKey(hwnd) != identity
+            || !GetInteractiveDesktopState().ok || GM_CONTROLLER.state.phase != "READY"
+            || __RESTART_IN_PROGRESS || REMOTE_STOP_IN_PROGRESS
             return false
-        __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK := MonotonicTickMs()
-        if !RC_PublishRuntimeSnapshot("data:image/jpeg;base64," jpeg,capturedAt,"",width,height,"INFO",RUN_ID)
+        ; 只有確認送達才更新成功時間，避免一次 PATCH 失敗吃掉下一個整分鐘。
+        status := "UPLOAD", sentTick := MonotonicTickMs()
+        if !RC_PublishRuntimeSnapshot("data:image/jpeg;base64," jpeg,capturedAt,"",width,height,"INFO",RUN_ID,&httpStatus)
             return false
+        __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK := sentTick
+        if state != __RUNTIME_PREVIEW
+            return false
+        state.lastOkAt := capturedAt
         ; 上傳過程可能收到暫停、停用診斷或換窗，因此送出後仍要確認操作條件。
         if LRM_LAST_INPUT < capturedTick && __RUNTIME_DIAGNOSTICS_ACTIVE && LrmInputAllowed(hwnd,identity)
             LRM_PREVIEW := {frame:safe,at:capturedAt,tick:capturedTick,hwnd:hwnd,identity:identity}
@@ -9711,29 +9759,85 @@ PublishVerifiedGamePreview() {
     return false
 }
 
-; 桌面存檔及遊戲上傳各自處理錯誤。錯誤截圖與定時截圖共用一個補拍計時器，
-; 若上次 OCR 花了數秒，僅等待剩餘冷卻，屆時重新拍攝，絕不補送舊畫面。
+; 遊戲預覽自行排下一次拍攝。桌面診斷照常存檔，額外的定時或錯誤通知也要
+; 通過同一個到期時間。OCR、網路或桌面存檔稍慢都不會導致整輪跳過。
 RuntimePreviewDue(force := false) {
     global __RUNTIME_DIAGNOSTICS_ACTIVE, __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK, REMOTE_CONTROL_ACTIVE
-    static busy := false
-    if !__RUNTIME_DIAGNOSTICS_ACTIVE || !REMOTE_CONTROL_ACTIVE || RCSH_TRANSPORT != "firestore" || busy
+    global __RUNTIME_PREVIEW, RUNTIME_DIAGNOSTICS_INTERVAL_SEC, __RESTART_IN_PROGRESS, REMOTE_STOP_IN_PROGRESS
+    ; 網路退避保留到成功，不因本機取圖結果改變、手動重拍或設定重載而失效。
+    static busy := false, uploadRetryAt := 0, fastRetries := []
+    if !__RUNTIME_DIAGNOSTICS_ACTIVE || !REMOTE_CONTROL_ACTIVE || RCSH_TRANSPORT != "firestore"
+        || __RESTART_IN_PROGRESS || REMOTE_STOP_IN_PROGRESS
         return false
-    if !force && __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK > 0 {
-        remaining := 60000 - (MonotonicTickMs() - __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK)
-        if remaining > 0 {
-            SetTimer(RuntimePreviewDue,-remaining)
-            return
-        }
+    previousCritical := Critical("On")
+    if busy {
+        if !force
+            SetTimer(RuntimePreviewDue,-1000)
+        Critical(previousCritical)
+        return false
     }
     busy := true
     try {
+        state := __RUNTIME_PREVIEW
+        interval := Max(60000,RUNTIME_DIAGNOSTICS_INTERVAL_SEC*1000)
+        nextShot := __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK ? __RUNTIME_LAST_REMOTE_SNAPSHOT_TICK+interval : 0
+        remaining := Max(uploadRetryAt,force ? 0 : Max(nextShot,state.retryAt))-MonotonicTickMs()
+        if remaining > 0 {
+            if !force
+                SetTimer(RuntimePreviewDue,-remaining)
+            return false
+        }
         SetTimer(RuntimePreviewDue,0)
-        return PublishVerifiedGamePreview()
-    } catch {
-        WriteLog("網頁遊戲圖擷取或上傳失敗，等待下次取樣","INFO")
-        return false
+        ; 僅保護檢查與排程，OCR 和網路期間仍可接收暫停、停止或切換設定。
+        Critical(previousCritical)
+        ok := false, status := "CAPTURE", httpStatus := 0
+        try ok := PublishVerifiedGamePreview(&status,&httpStatus)
+        ; 不回傳例外原文，避免路徑、OCR 文字和帳號資訊進入控制頁。
+        catch
+            ok := false
+        Critical("On")
+        now := MonotonicTickMs()
+        if ok
+            uploadRetryAt := 0
+        else if status = "UPLOAD" {
+            ; 每次斷線最多一次快速補傳，每小時至多十二次。明確權限、配額拒絕
+            ; 或連續失敗則回到設定週期，避免伺服器已寫入但回應遺失時密集重送。
+            while fastRetries.Length && now-fastRetries[1]>=3600000
+                fastRetries.RemoveAt(1)
+            fast := !uploadRetryAt && fastRetries.Length<12
+                && (httpStatus=0 || httpStatus=408 || httpStatus>=500)
+            if fast
+                fastRetries.Push(now)
+            uploadRetryAt := now+(fast ? 10000 : interval)
+        }
+        if state != __RUNTIME_PREVIEW || !__RUNTIME_DIAGNOSTICS_ACTIVE || !REMOTE_CONTROL_ACTIVE
+            || __RESTART_IN_PROGRESS || REMOTE_STOP_IN_PROGRESS
+            return false
+
+        previous := state.status
+        state.status := ok ? "OK" : status
+        state.statusAt := ok ? state.lastOkAt : RC_UnixMs()
+        if ok {
+            state.failures := 0, state.retryAt := 0
+            delay := Max(1,__RUNTIME_LAST_REMOTE_SNAPSHOT_TICK+interval-now)
+        } else {
+            ; 每次重新抓原圖、驗窗、遮蔽及 OCR，絕不補送舊圖。本機失敗逐步
+            ; 降頻至 30 秒一次，交替失敗也不重設次數，直到真正上傳成功。
+            state.failures++
+            delay := [5000,10000,15000,20000,30000][Min(state.failures,5)]
+            if status = "WAITING"
+                delay := 15000
+            state.retryAt := Max(now+delay,uploadRetryAt)
+            delay := Max(state.retryAt,nextShot)-now
+        }
+        SetTimer(RuntimePreviewDue,-delay)
+        Critical(previousCritical)
+        if previous != state.status || (!ok && Mod(state.failures,10)=0)
+            WriteLog("網頁遊戲圖 " state.status "｜連續失敗=" state.failures "｜下次取樣約 " Ceil(delay/1000) " 秒","INFO")
+        return ok
     } finally {
         busy := false
+        Critical(previousCritical)
     }
 }
 

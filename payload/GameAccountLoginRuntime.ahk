@@ -165,6 +165,18 @@ class GameAccountLoginIo {
                 obs.detail := IsObject(blocker)
                     ? "上層視窗重疊 hwnd=" blocker.hwnd " 大小=" blocker.rect.w "x" blocker.rect.h
                     : "可見視窗清單找不到原遊戲視窗"
+                ; 遮擋可能在使用者查看日誌前就消失。只有連接流程需要這份本機診斷，
+                ; 不讀視窗標題、內容或完整路徑。若查不到或代號被重用，仍按遮擋處理。
+                if connect && IsObject(blocker) {
+                    try {
+                        selector := "ahk_id " blocker.hwnd
+                        ownerPid := WinGetPID(selector)
+                        ownerName := WinGetProcessName(selector)
+                        ownerClass := WinGetClass(selector)
+                        if ownerPid && ownerPid = WinGetPID(selector)
+                            obs.detail .= " pid=" ownerPid " exe=" ownerName " class=" ownerClass
+                    }
+                }
                 return obs
             }
             if !this.Surface(rect).ok {
@@ -281,8 +293,59 @@ class GameAccountLoginIo {
     }
 }
 
+; 僅在需要遊戲輸入的短時間變更置頂。保留原本已由使用者置頂的狀態，
+; 不移動視窗、不改尺寸。提前結束腳本時也要還原，且不能誤動重新使用 HWND 的其他程序。
+class GameInputPin {
+    ; 只有主程式確實變更了樣式才持有這個參照，暫停時可立即歸還。
+    static active := 0
+    cleanup := 0
+    released := false
+    __New(hwnd,pid) {
+        this.target := "ahk_id " hwnd, this.pid := pid
+        prior := Critical("On")
+        try {
+            if !hwnd || !pid || !this.SameGame()
+                throw Error("暫時置頂前遊戲身分已改變")
+            if WinGetExStyle(this.target) & 0x8
+                return
+            this.cleanup := ObjBindMethod(this,"Release")
+            OnExit(this.cleanup,-1)
+            WinSetAlwaysOnTop(1,this.target)
+            if !this.SameGame() || !(WinGetExStyle(this.target) & 0x8)
+                throw Error("Windows 未確認遊戲置頂")
+            GameInputPin.active := this
+        } catch as pinError {
+            this.Release()
+            throw pinError
+        } finally Critical(prior)
+    }
+    SameGame() {
+        try return WinGetPID(this.target) = this.pid && WinGetClass(this.target) = "UnrealWindow"
+        return false
+    }
+    Release(*) {
+        if !IsObject(this.cleanup)
+            return 0
+        prior := Critical("On")
+        try {
+            if this.SameGame() && (WinGetExStyle(this.target) & 0x8)
+                WinSetAlwaysOnTop(0,this.target)
+        } catch {
+            try WriteLog("遊戲暫時置頂還原未完成，請核對視窗狀態","INFO")
+        } finally {
+            try OnExit(this.cleanup,0)
+            if GameInputPin.active = this
+                GameInputPin.active := 0
+            this.cleanup := 0, this.released := true
+            Critical(prior)
+        }
+        return 0
+    }
+}
+
 ; 連接只允許遊戲本身，不沿用帳號彈窗允許的同程序對話框。
 class GameConnectIo extends GameAccountLoginIo {
+    inputPin := 0
     sent := false
     generation := -1
     token := ""
@@ -293,27 +356,79 @@ class GameConnectIo extends GameAccountLoginIo {
         return super.Intent()
     }
     Foreground() => DllCall("GetForegroundWindow","Ptr")
-    foregroundRequested := false
-    RequestForeground() => DllCall("user32\SetForegroundWindow","Ptr",this.hwnd,"Int")
-    TryRequestForeground(confirmedToken) {
-        ; 只對原本的遊戲程序提出一次一般前景請求。不點標題列、不發快捷鍵；
-        ; 若 Windows 拒絕，仍可在原等待期限內由使用者自行切回。
-        priorCritical := Critical("On")
+    ForegroundInfo() {
+        ; 前景可能屬於已經隱藏的 SDK 視窗。本機只記檔名、類別與可見性，
+        ; 不取視窗標題或內容，查詢途中視窗消失也不能中斷登入等待。
+        hwnd := this.Foreground()
+        if !hwnd
+            return "hwnd=0"
+        original := DetectHiddenWindows(true)
         try {
-            if this.foregroundRequested || this.sent || this.generation >= 0
-                || confirmedToken = "" || confirmedToken != this.token || confirmedToken != GM_LoginScheduleToken()
-                || this.Intent() != "RUN" || this.Alive() != true || !this.InputQuiescent()
-                || GetWutheringGameHwnd() != this.hwnd || WinGetPID("ahk_id " this.hwnd) != this.pid
-                || !this.SurfaceAllowed(this.hwnd) || this.Foreground() = this.hwnd
-                return false
-            this.foregroundRequested := true
-            this.RequestForeground()
+            target := "ahk_id " hwnd
+            name := WinGetProcessName(target), cls := WinGetClass(target)
+            visible := DllCall("user32\IsWindowVisible","Ptr",hwnd,"Int")
+            if hwnd = this.Foreground()
+                return "exe=" name " class=" cls " visible=" visible
+        } catch {
+            return "無法取得前景資訊"
+        } finally DetectHiddenWindows(original)
+        return "前景已變更"
+    }
+    foregroundAttempts := 0
+    nextForegroundAt := 0
+    RequestForeground() {
+        ; 第一次先向 Windows 請求，仍留在背景時再用 AHK 針對同一 HWND 啟用。
+        ; 不呼叫一般座標點擊流程，不點標題列，也不操作前景中的其他程式。
+        if this.foregroundAttempts = 1
+            DllCall("user32\SetForegroundWindow","Ptr",this.hwnd,"Int")
+        else
+            WinActivate("ahk_id " this.hwnd)
+    }
+    FocusBlocked() {
+        ; 庫洛 SDK 的隱藏對話框也可能持有前景。只要遊戲被停用，或有可見的
+        ; 標準對話框，就保留現況，不能把驗證提示壓到遊戲底下。
+        active := this.Foreground()
+        try return !DllCall("user32\IsWindowEnabled","Ptr",this.hwnd,"Int")
+            || (active && DllCall("user32\IsWindowVisible","Ptr",active,"Int")
+                && WinGetClass("ahk_id " active) = "#32770")
+        ; 視窗切換中途消失時，等下一輪取得完整資料後才可操作。
+        catch TargetError
             return true
-        } finally Critical(priorCritical)
+    }
+    TryRequestForeground(confirmedToken) {
+        ; 區服原本就正確時不會經過選服點擊。把短暫置頂提前到前景請求之前，
+        ; 每次至少相隔四秒，整輪最多三次。等待期間不長駐置頂，不延長連接期限。
+        if this.foregroundAttempts >= 3 || this.Now() < this.nextForegroundAt
+            return false
+        priorCritical := Critical("On"), pin := 0
+        try {
+            if !this.MayActivate(confirmedToken)
+                return false
+            this.foregroundAttempts++
+            this.nextForegroundAt := this.Now()+4000
+            pin := GameInputPin(this.hwnd,this.pid)
+            ; 置頂可能已讓遊戲成為前景，或期間已失去操作資格。重新核對才可要求啟用。
+            if this.MayActivate(confirmedToken)
+                this.RequestForeground()
+            return true
+        } finally {
+            if IsObject(pin)
+                pin.Release()
+            Critical(priorCritical)
+        }
+    }
+    MayActivate(confirmedToken) {
+        return !this.sent && this.generation < 0 && confirmedToken != ""
+            && confirmedToken = this.token && confirmedToken = GM_LoginScheduleToken()
+            && this.Intent() = "RUN" && this.Alive() = true && this.InputQuiescent()
+            && GetWutheringGameHwnd() = this.hwnd && WinGetPID("ahk_id " this.hwnd) = this.pid
+            && this.SurfaceAllowed(this.hwnd) && this.Foreground() != this.hwnd && !this.FocusBlocked()
     }
     FinalGuard(obs,requireDay := true) {
         global GM_CONTROLLER
-        return !this.sent && this.Foreground() = this.hwnd && this.token = GM_LoginScheduleToken()
+        ; 暫停已還原本輪的置頂，恢復時必須先回外層重新取圖及驗服。
+        return !this.sent && (!IsObject(this.inputPin) || !this.inputPin.released)
+            && this.Foreground() = this.hwnd && this.token = GM_LoginScheduleToken()
             && super.FinalGuard(obs,requireDay && !GM_CONTROLLER.managed)
     }
     Confirm(obs) {
